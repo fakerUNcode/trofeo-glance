@@ -271,9 +271,14 @@ class TestGlanceV2(unittest.TestCase):
         ]
         img_on = render_frame(snap, theme_name="cement_frost", layout=lay, pet_engine=pe, pet_enabled=True, pet_position="col:0", pet_anchor="bl", telemetry=tel)
         img_off = render_frame(snap, theme_name="cement_frost", layout=lay, pet_engine=pe, pet_enabled=False, pet_position="col:0", pet_anchor="bl", telemetry=tel)
+        # Single card with pet moved elsewhere vs embedded in agent_br must differ & fill freed space cleanly
+        img_free = render_frame(DisplaySnapshot(now_ts=now, weather=wx, agents=[demo[1]], active_index=0), theme_name="cement_frost", pet_engine=pe, pet_enabled=True, pet_position="dedicated", telemetry=tel)
+        img_emb = render_frame(DisplaySnapshot(now_ts=now, weather=wx, agents=[demo[1]], active_index=0), theme_name="cement_frost", pet_engine=pe, pet_enabled=True, pet_position="agent_br", telemetry=tel)
         self.assertEqual(img_on.size, (WIDTH, HEIGHT))
         self.assertNotEqual(img_on.tobytes(), img_off.tobytes())
+        self.assertNotEqual(img_free.tobytes(), img_emb.tobytes())
         self.assertLess(len(encode_jpeg_for_ly(img_on)), 450_000)
+        self.assertLess(len(encode_jpeg_for_ly(img_free)), 450_000)
 
 
 if __name__ == "__main__":

@@ -182,6 +182,7 @@ class AgentState:
     workspace: str = ""
     step_count: int = 0
     current_step_label: str = ""
+    recent_steps: list[str] = field(default_factory=list)
     quota: AgentQuota = field(default_factory=AgentQuota)
     updated_at: float = field(default_factory=time.time)
     is_active: bool = True
@@ -201,6 +202,7 @@ class AgentState:
             "workspace": self.workspace,
             "step_count": self.step_count,
             "current_step_label": self.current_step_label,
+            "recent_steps": list(self.recent_steps),
             "quota": self.quota.to_dict(now_ts),
             "updated_at": self.updated_at,
             "is_active": self.is_active,

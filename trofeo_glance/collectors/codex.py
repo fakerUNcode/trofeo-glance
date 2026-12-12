@@ -20,10 +20,10 @@ _STATE_DB = _CODEX_DIR / "state_5.sqlite"
 _HISTORY_DB = _CODEX_DIR / "thread_history_1.sqlite"
 
 
-def _latest_turn_snippet(thread_id: str) -> tuple[str, str]:
-    """Return (turn_status, important_prompt) from thread_history_1.sqlite."""
+def _latest_turn_snippet(thread_id: str) -> tuple[str, str, list[str]]:
+    """Return (turn_status, important_prompt, recent_steps) from thread_history_1.sqlite."""
     if not _HISTORY_DB.exists():
-        return "", ""
+        return "", "", []
     try:
         con = sqlite3.connect(f"file:{_HISTORY_DB}?mode=ro", uri=True, timeout=0.5)
         cur = con.cursor()
@@ -32,22 +32,24 @@ def _latest_turn_snippet(thread_id: str) -> tuple[str, str]:
             (thread_id,),
         ).fetchone()
         items = cur.execute(
-            "SELECT item_type, item_json FROM thread_items WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 6",
+            "SELECT item_type, item_json FROM thread_items WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 10",
             (thread_id,),
         ).fetchall()
         con.close()
     except Exception:
-        return "", ""
+        return "", "", []
 
     t_status = str(turn[1]) if turn else ""
     if turn and turn[2]:
         try:
             err = json.loads(turn[2])
             if err:
-                return "error", clean_prompt_text(str(err.get("message") or err))
+                return "error", format_clean_digest(str(err.get("message") or err), max_len=320), []
         except Exception:
             pass
 
+    prompt = ""
+    steps: list[str] = []
     for item_type, item_json in items:
         try:
             obj = json.loads(item_json)
@@ -57,13 +59,17 @@ def _latest_turn_snippet(thread_id: str) -> tuple[str, str]:
             txt = obj.get("text") or obj.get("message") or ""
             if not txt and isinstance(obj.get("content"), list):
                 txt = " ".join(str(c.get("text") or "") for c in obj["content"] if isinstance(c, dict))
-            if txt:
-                return t_status, clean_prompt_text(str(txt))
+            if txt and not prompt:
+                prompt = format_clean_digest(str(txt), max_len=320)
         elif item_type == "commandExecution":
             cmd = obj.get("command") or obj.get("parsed_cmd") or ""
             if cmd:
-                return t_status, clean_prompt_text(f"执行命令：{cmd}")
-    return t_status, ""
+                act = clean_prompt_text(f"执行命令：{cmd}", max_len=96)
+                if not prompt:
+                    prompt = act
+                if act not in steps:
+                    steps.append(act)
+    return t_status, prompt, list(reversed(steps[-4:]))
 
 
 class CodexCollector:
@@ -114,9 +120,9 @@ class CodexCollector:
             if not is_live and age > recent_window_s:
                 continue
 
-            t_status, snippet = _latest_turn_snippet(tid)
+            t_status, snippet, recent_steps = _latest_turn_snippet(tid)
             if not snippet and preview:
-                snippet = clean_prompt_text(str(preview))
+                snippet = format_clean_digest(str(preview), max_len=320)
 
             if t_status == "error":
                 status = AgentStatus.ERROR
@@ -144,6 +150,7 @@ class CodexCollector:
                     workspace=ws,
                     step_count=max(1, int(tokens_used or 0) // 10000),
                     current_step_label=f"{int(tokens_used or 0) // 1000}K tok",
+                    recent_steps=recent_steps,
                     quota=eff_quota,
                     updated_at=upd or now,
                     is_active=True,

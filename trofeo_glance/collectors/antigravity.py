@@ -25,18 +25,19 @@ _SUMMARIES_DB = _AGY_DIR / "conversation_summaries.db"
 _BRAIN_DIR = _AGY_DIR / "brain"
 
 
-def _inspect_transcript(conv_id: str) -> tuple[str, str, float, int]:
-    """Return (important_prompt, model_name, last_step_ts, total_tokens) from transcript."""
+def _inspect_transcript(conv_id: str) -> tuple[str, str, float, int, list[str]]:
+    """Return (important_prompt, model_name, last_step_ts, total_tokens, recent_steps) from transcript."""
     tr = _BRAIN_DIR / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
     if not tr.exists():
-        return "", "", 0.0, 0
+        return "", "", 0.0, 0, []
 
-    lines = tail_lines(tr, count=25)
+    lines = tail_lines(tr, count=35)
     prompt = ""
     model = ""
     last_ts = 0.0
     total_tokens = 0
     needs_input_hint = False
+    actions: list[str] = []
 
     for line in lines:
         try:
@@ -55,24 +56,29 @@ def _inspect_transcript(conv_id: str) -> tuple[str, str, float, int]:
         step_type = str(obj.get("type") or "")
         tcalls = obj.get("tool_calls") or []
         if isinstance(tcalls, list) and tcalls:
-            last_tc = tcalls[-1] if isinstance(tcalls[-1], dict) else {}
-            tname = str(last_tc.get("name") or "")
-            if tname in ("ask_question", "enter_plan_mode"):
-                needs_input_hint = True
-            args = last_tc.get("arguments") or {}
-            if isinstance(args, dict):
-                act = format_tool_action(tname, args)
-                if act:
-                    prompt = act
+            for tc in tcalls:
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("name") or "")
+                if tname in ("ask_question", "enter_plan_mode"):
+                    needs_input_hint = True
+                args = tc.get("arguments") or {}
+                if isinstance(args, dict):
+                    act = format_tool_action(tname, args)
+                    if act:
+                        prompt = act
+                        if not actions or actions[-1] != act:
+                            actions.append(act)
         content = obj.get("content")
         if isinstance(content, str) and content.strip() and step_type in ("PLANNER_RESPONSE", "GENERIC"):
-            cleaned = format_clean_digest(content, max_len=88)
+            cleaned = format_clean_digest(content, max_len=320)
             if cleaned:
                 prompt = cleaned
 
     if needs_input_hint and prompt:
         prompt = f"等待确认 · {prompt}"
-    return prompt, model, last_ts, total_tokens
+    recent_steps = [a for a in actions if a != prompt][-4:]
+    return prompt, model, last_ts, total_tokens, recent_steps
 
 
 class AntigravityCollector:
@@ -124,9 +130,9 @@ class AntigravityCollector:
             if not is_running and age > recent_window_s:
                 continue
 
-            prompt, model, last_step_ts, total_tokens = _inspect_transcript(conv_id)
+            prompt, model, last_step_ts, total_tokens, recent_steps = _inspect_transcript(conv_id)
             if not prompt and preview:
-                prompt = clean_prompt_text(str(preview))
+                prompt = format_clean_digest(str(preview), max_len=320)
 
             if is_running:
                 if prompt.startswith("等待确认"):
@@ -160,6 +166,7 @@ class AntigravityCollector:
                     workspace=ws_name,
                     step_count=int(step_count or 0),
                     current_step_label=f"Step {int(step_count or 0)}",
+                    recent_steps=recent_steps,
                     quota=quota,
                     updated_at=mod_ts or now,
                     is_active=True,

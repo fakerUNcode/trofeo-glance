@@ -563,6 +563,7 @@ def render_frame(
         cw = (WIDTH - pad_x - cur_x) if idx_c == len(cols) - 1 else int(round(avail_w * w_ratio))
         mods = (col.get("modules") or [{"type": "custom_text"}])[:4]
         rects = _compute_module_rects(cur_x, pad_y, cw, avail_h, len(mods))
+        ctx["cur_col_idx"] = idx_c
         for mod, (mx, my, mw, mh) in zip(mods, rects):
             _render_module(canvas, mx, my, mw, mh, mod, ctx)
         _paste_pet_if_targeted(canvas, f"col:{idx_c}", cur_x, pad_y, cw, avail_h, active_status, ctx)
@@ -633,6 +634,42 @@ def render_widget_thumbnail(
     return card.convert("RGB").resize((320, 160), Image.Resampling.LANCZOS)
 
 
+def _compute_pet_rect(
+    target_slots: tuple[str, ...],
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    status: AgentStatus,
+    snap: DisplaySnapshot,
+    ctx: dict[str, Any],
+) -> Optional[tuple[int, int, int, int]]:
+    """Return exact (px0, py0, px1, py1) occupied by pet in this card, or None if elsewhere/hidden."""
+    if not ctx.get("pet_enabled", True) or ctx["pet_position"] == "hidden":
+        return None
+    if ctx["pet_position"] not in target_slots or ctx["pet_engine"] is None:
+        return None
+    target_h = max(44, min(int(h * 0.40 * ctx["pet_scale"]), 160))
+    pet_img = ctx["pet_engine"].get_frame(ctx["pet_id"], status, snap.now_ts, target_h)
+    if pet_img is None:
+        return None
+    anc = str(ctx.get("pet_anchor") or "br")
+    pad_x, pad_y = 14, 10
+    if anc == "bl":
+        px, py = x + pad_x, y + h - pet_img.height - pad_y
+    elif anc == "tr":
+        px, py = x + w - pet_img.width - pad_x, y + pad_y
+    elif anc == "tl":
+        px, py = x + pad_x, y + pad_y
+    elif anc == "center":
+        px, py = x + (w - pet_img.width) // 2, y + (h - pet_img.height) // 2
+    else:
+        px, py = x + w - pet_img.width - pad_x, y + h - pet_img.height - pad_y
+    px = max(x + 4, px)
+    py = max(y + 4, py)
+    return (px, py, px + pet_img.width, py + pet_img.height)
+
+
 def _paste_pet_if_targeted(
     canvas: Image.Image,
     target_slot: str,
@@ -653,20 +690,10 @@ def _paste_pet_if_targeted(
     if pet_img is None:
         return
 
-    anc = str(ctx.get("pet_anchor") or "br")
-    pad_x, pad_y = 14, 10
-    if anc == "bl":
-        px, py = x + pad_x, y + h - pet_img.height - pad_y
-    elif anc == "tr":
-        px, py = x + w - pet_img.width - pad_x, y + pad_y
-    elif anc == "tl":
-        px, py = x + pad_x, y + pad_y
-    elif anc == "center":
-        px, py = x + (w - pet_img.width) // 2, y + (h - pet_img.height) // 2
-    else:  # br
-        px, py = x + w - pet_img.width - pad_x, y + h - pet_img.height - pad_y
-
-    canvas.alpha_composite(pet_img, (max(x + 4, px), max(y + 4, py)))
+    rect = _compute_pet_rect((target_slot,), x, y, w, h, status, snap, ctx)
+    if rect is None:
+        return
+    canvas.alpha_composite(pet_img, (rect[0], rect[1]))
 
 
 def _render_module(
@@ -808,9 +835,13 @@ def _draw_agent_stage(
         _paste_pet_if_targeted(canvas, "agent_br", x, y, w, h, AgentStatus.IDLE, ctx)
         return
 
+    col_idx = ctx.get("cur_col_idx", -1)
+    col_slot = f"col:{col_idx}" if col_idx >= 0 else ""
+
     if len(agents) == 1 or layout_mode == "single" or w < 460:
         ag = snap.current_agent or agents[0]
-        _draw_single_agent_card(canvas, x, y, w, h, ag, snap, theme, ctx)
+        pet_rect = _compute_pet_rect(("agent_br", col_slot), x, y, w, h, ag.status, snap, ctx)
+        _draw_single_agent_card(canvas, x, y, w, h, ag, snap, theme, ctx, pet_rect=pet_rect)
         _paste_pet_if_targeted(canvas, "agent_br", x, y, w, h, ag.status, ctx)
         return
 
@@ -824,9 +855,24 @@ def _draw_agent_stage(
     show_rail = n > 2
     pane_h = h - (36 if show_rail else 0)
 
-    _draw_split_agent_pane(canvas, x, y, half_w, pane_h, left_ag, snap, theme, ctx, reserve_pet=False, is_hero=True)
-    pet_on_right = bool(ctx.get("pet_enabled", True)) and ctx["pet_position"] == "agent_br" and ctx.get("pet_anchor", "br") == "br"
-    _draw_split_agent_pane(canvas, x + half_w + split_gap, y, w - half_w - split_gap, pane_h, right_ag, snap, theme, ctx, reserve_pet=pet_on_right, is_hero=False)
+    # Check exact pet overlap per split pane (supports agent_br or col:N placement)
+    anc = str(ctx.get("pet_anchor") or "br")
+    rx, rw = x + half_w + split_gap, w - half_w - split_gap
+    left_pet_rect = None
+    right_pet_rect = None
+    if bool(ctx.get("pet_enabled", True)):
+        if ctx["pet_position"] == "agent_br":
+            right_pet_rect = _compute_pet_rect(("agent_br",), rx, y, rw, pane_h, right_ag.status, snap, ctx)
+        elif ctx["pet_position"] == col_slot:
+            col_rect = _compute_pet_rect((col_slot,), x, y, w, h, active_status_for_col := left_ag.status, snap, ctx)
+            if col_rect is not None:
+                if col_rect[0] < x + half_w:
+                    left_pet_rect = col_rect
+                if col_rect[2] > rx:
+                    right_pet_rect = col_rect
+
+    _draw_split_agent_pane(canvas, x, y, half_w, pane_h, left_ag, snap, theme, ctx, pet_rect=left_pet_rect, is_hero=True)
+    _draw_split_agent_pane(canvas, rx, y, rw, pane_h, right_ag, snap, theme, ctx, pet_rect=right_pet_rect, is_hero=False)
 
     if show_rail:
         draw = ImageDraw.Draw(canvas)
@@ -884,6 +930,32 @@ def _resolve_agent_header_lines(agent: AgentState, ag_cfg: dict[str, Any]) -> tu
     return primary, " · ".join(sec_parts)
 
 
+def _line_bounds_avoiding_pet(
+    base_x: int,
+    full_w: float,
+    line_y: int,
+    line_h: int,
+    pet_rect: Optional[tuple[int, int, int, int]],
+    card_center_x: float,
+) -> tuple[int, float]:
+    """Use full card width unless a pet sprite vertically overlaps this exact line."""
+    if pet_rect is None:
+        return base_x, full_w
+    px0, py0, px1, py1 = pet_rect
+    # No vertical overlap -> full width!
+    if (line_y + line_h) <= (py0 - 6) or line_y >= (py1 + 6):
+        return base_x, full_w
+    pet_cx = (px0 + px1) / 2.0
+    if pet_cx >= card_center_x:
+        # Pet is on the right -> trim right margin cleanly
+        avail = max(80.0, (px0 - 12) - base_x)
+        return base_x, min(full_w, avail)
+    # Pet is on the left -> shift line start past pet
+    new_x = max(base_x, px1 + 12)
+    avail = max(80.0, (base_x + full_w) - new_x)
+    return new_x, avail
+
+
 def _draw_structured_digest(
     draw: ImageDraw.ImageDraw,
     ix: int,
@@ -895,26 +967,42 @@ def _draw_structured_digest(
     theme: DesignTheme,
     ag_cfg: dict[str, Any],
     compact: bool = False,
+    pet_rect: Optional[tuple[int, int, int, int]] = None,
 ) -> None:
-    """Render clean structured Task + Action/Status digest chips."""
+    """Space-filling adaptive digest: expands across freed width/height when pet is elsewhere."""
     st = theme.status_style(agent.status)
     show_chat = ag_cfg.get("show_chat_title", True)
     show_prompt = ag_cfg.get("show_prompt", True)
+    card_cx = ix + max_w / 2.0
 
     f_tag = _load_font("cjk_bold", 14 if compact else 16)
     f_task = _theme_text_font(theme, agent.task_title or "", 19 if compact else 23)
-    f_act = _load_font("cjk_reg", 18 if compact else 22)
+    f_act = _load_font("cjk_reg", 18 if compact else 21)
+    f_step = _load_font("cjk_reg", 15 if compact else 17)
 
-    if show_chat and agent.task_title and cy + 32 <= bottom_limit:
+    # 1. Task block (wraps up to 2 lines if space permits)
+    if show_chat and agent.task_title and cy + 28 <= bottom_limit:
+        lx, lw = _line_bounds_avoiding_pet(ix, max_w, cy, 28, pet_rect, card_cx)
         tag_txt = "任务"
         tw = _text_width(draw, tag_txt, f_tag) + 14
-        draw.rounded_rectangle([ix, cy + 3, int(ix + tw), cy + (26 if compact else 29)], radius=6, fill=hex_to_rgba(theme.card_elevated))
-        draw.text((ix + 7, cy + (4 if compact else 5)), tag_txt, font=f_tag, fill=hex_to_rgba(theme.ink_secondary))
-        tx = int(ix + tw + 10)
-        task_clean = _truncate_text(draw, format_clean_digest(agent.task_title, 72), f_task, max(60, max_w - tw - 10))
-        draw.text((tx, cy), task_clean, font=f_task, fill=hex_to_rgba(theme.ink_primary))
-        cy += 34 if compact else 40
+        draw.rounded_rectangle([lx, cy + 3, int(lx + tw), cy + (25 if compact else 29)], radius=6, fill=hex_to_rgba(theme.card_elevated))
+        draw.text((lx + 7, cy + (4 if compact else 5)), tag_txt, font=f_tag, fill=hex_to_rgba(theme.ink_secondary))
 
+        task_clean = format_clean_digest(agent.task_title, 180)
+        first_w = max(60.0, lw - tw - 10)
+        t_lines = _wrap_lines(draw, task_clean, f_task, first_w)
+        if t_lines:
+            draw.text((int(lx + tw + 10), cy), t_lines[0], font=f_task, fill=hex_to_rgba(theme.ink_primary))
+            cy += 28 if compact else 34
+            if len(t_lines) > 1 and cy + 56 <= bottom_limit:
+                lx2, lw2 = _line_bounds_avoiding_pet(ix, max_w, cy, 26, pet_rect, card_cx)
+                rem_t = _truncate_text(draw, " ".join(t_lines[1:]), f_task, lw2)
+                draw.text((lx2, cy), rem_t, font=f_task, fill=hex_to_rgba(theme.ink_primary))
+                cy += 28 if compact else 34
+            else:
+                cy += 4
+
+    # 2. Action / Status Prompt block (dynamically wraps across ALL available lines!)
     if show_prompt and agent.important_prompt and cy + 28 <= bottom_limit:
         act_label = {
             AgentStatus.NEEDS_APPROVAL: "审批",
@@ -923,19 +1011,59 @@ def _draw_structured_digest(
             AgentStatus.DONE: "结果",
             AgentStatus.STALE: "停滞",
         }.get(agent.status, "动作")
-        aw = _text_width(draw, act_label, f_tag) + 14
-        draw.rounded_rectangle([ix, cy + 3, int(ix + aw), cy + (26 if compact else 29)], radius=6, fill=hex_to_rgba(st.pill_bg))
-        draw.text((ix + 7, cy + (4 if compact else 5)), act_label, font=f_tag, fill=hex_to_rgba(st.pill_fg))
 
-        digest = format_clean_digest(agent.important_prompt, 110)
-        first_line_w = max(60, max_w - aw - 10)
-        wrapped = _wrap_lines(draw, digest, f_act, first_line_w)
-        if wrapped:
-            draw.text((int(ix + aw + 10), cy), wrapped[0], font=f_act, fill=hex_to_rgba(st.prompt_fg))
-            cy += 28 if compact else 34
-            if len(wrapped) > 1 and cy + 26 <= bottom_limit:
-                line2 = _truncate_text(draw, " ".join(wrapped[1:]), f_act, max_w)
-                draw.text((ix, cy), line2, font=f_act, fill=hex_to_rgba(st.prompt_fg))
+        lx, lw = _line_bounds_avoiding_pet(ix, max_w, cy, 28, pet_rect, card_cx)
+        aw = _text_width(draw, act_label, f_tag) + 14
+        draw.rounded_rectangle([lx, cy + 3, int(lx + aw), cy + (25 if compact else 29)], radius=6, fill=hex_to_rgba(st.pill_bg))
+        draw.text((lx + 7, cy + (4 if compact else 5)), act_label, font=f_tag, fill=hex_to_rgba(st.pill_fg))
+
+        digest = format_clean_digest(agent.important_prompt, 320)
+        line_step = 27 if compact else 32
+        # Wrap greedily line-by-line respecting pet_rect per line!
+        rem_text = digest
+        first_line = True
+        max_act_lines = 4 if compact else 5
+        drawn_lines = 0
+        while rem_text and drawn_lines < max_act_lines and (cy + line_step) <= bottom_limit + 4:
+            cur_x, cur_w = _line_bounds_avoiding_pet(ix, max_w, cy, line_step, pet_rect, card_cx)
+            if first_line:
+                draw_x = int(cur_x + aw + 10)
+                avail_w = max(50.0, cur_w - aw - 10)
+            else:
+                draw_x = cur_x
+                avail_w = cur_w
+
+            # Check if this is the last possible line before bottom_limit or max_act_lines
+            is_last_slot = (drawn_lines + 1 >= max_act_lines) or (cy + line_step * 2 > bottom_limit + 4)
+            wrapped_step = _wrap_lines(draw, rem_text, f_act, avail_w)
+            if not wrapped_step:
+                break
+            if is_last_slot and len(wrapped_step) > 1:
+                line_out = _truncate_text(draw, rem_text, f_act, avail_w)
+                rem_text = ""
+            else:
+                line_out = wrapped_step[0]
+                rem_text = " ".join(wrapped_step[1:]).strip()
+            draw.text((draw_x, cy), line_out, font=f_act, fill=hex_to_rgba(st.prompt_fg))
+            cy += line_step
+            first_line = False
+            drawn_lines += 1
+
+    # 3. Recent Steps Timeline (fills remaining freed vertical space automatically!)
+    steps = [s for s in (agent.recent_steps or []) if s]
+    if show_prompt and steps and (bottom_limit - cy) >= 34:
+        cy += 4
+        lx_div, lw_div = _line_bounds_avoiding_pet(ix, max_w, cy, 8, pet_rect, card_cx)
+        draw.line([(lx_div, cy), (lx_div + lw_div, cy)], fill=hex_to_rgba(theme.divider), width=1)
+        cy += 8
+        step_h = 22 if compact else 26
+        for step_txt in steps:
+            if cy + step_h > bottom_limit + 2:
+                break
+            sx, sw = _line_bounds_avoiding_pet(ix, max_w, cy, step_h, pet_rect, card_cx)
+            s_clean = _truncate_text(draw, f"· {format_clean_digest(step_txt, 90)}", f_step, sw)
+            draw.text((sx, cy), s_clean, font=f_step, fill=hex_to_rgba(theme.ink_muted))
+            cy += step_h
 
 
 def _draw_single_agent_card(
@@ -948,6 +1076,7 @@ def _draw_single_agent_card(
     snap: DisplaySnapshot,
     theme: DesignTheme,
     ctx: dict[str, Any],
+    pet_rect: Optional[tuple[int, int, int, int]] = None,
 ) -> None:
     ag_cfg: dict[str, Any] = ctx["agent_display"]
     st = theme.status_style(agent.status)
@@ -1016,8 +1145,7 @@ def _draw_single_agent_card(
     if compact:
         return
 
-    pet_reserve = 136 if (bool(ctx.get("pet_enabled", True)) and ctx["pet_position"] == "agent_br" and ctx.get("pet_anchor", "br") == "br") else 0
-    _draw_structured_digest(draw, ix, cy + 4, w - 64 - pet_reserve, y + h - 18, agent, snap, theme, ag_cfg, compact=False)
+    _draw_structured_digest(draw, ix, cy + 4, w - 64, y + h - 16, agent, snap, theme, ag_cfg, compact=False, pet_rect=pet_rect)
 
 
 def _draw_split_agent_pane(
@@ -1030,7 +1158,7 @@ def _draw_split_agent_pane(
     snap: DisplaySnapshot,
     theme: DesignTheme,
     ctx: dict[str, Any],
-    reserve_pet: bool = False,
+    pet_rect: Optional[tuple[int, int, int, int]] = None,
     is_hero: bool = False,
 ) -> None:
     ag_cfg: dict[str, Any] = ctx["agent_display"]
@@ -1092,8 +1220,7 @@ def _draw_split_agent_pane(
                 draw.text((sx + 11, cy + 11), zh_txt, font=f_zh, fill=hex_to_rgba(st.pill_fg))
         cy += 64
 
-    max_tw = w - 40 - (98 if reserve_pet else 0)
-    _draw_structured_digest(draw, ix, cy, max_tw, y + h - 16, agent, snap, theme, ag_cfg, compact=True)
+    _draw_structured_digest(draw, ix, cy, w - 40, y + h - 14, agent, snap, theme, ag_cfg, compact=True, pet_rect=pet_rect)
 
 
 def _draw_agent_board(
