@@ -13,7 +13,7 @@
   "http_host": "127.0.0.1",
   "http_port": 8765,
   "usb_enabled": true,
-  "demo_mode": true,
+  "demo_mode": false,
   "active_recent_window_s": 1800,
   "pet_id": "default_futaba",
   "pet_position": "agent_br",

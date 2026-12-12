@@ -1,0 +1,55 @@
+name: Release Windows & macOS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: |
+          python -m PyInstaller --noconfirm --clean --windowed --name TrofeoGlanceDaemon --add-data "trofeo_glance/assets;trofeo_glance/assets" --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder run_daemon.py
+          python -m PyInstaller --noconfirm --clean --windowed --name TrofeoGlanceStudio --add-data "trofeo_glance/assets;trofeo_glance/assets" --hidden-import webview.platforms.edgechromium run_studio.py
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/TrofeoGlance -Force | Out-Null
+          Copy-Item dist/TrofeoGlanceDaemon/* dist/TrofeoGlance -Recurse -Force
+          Copy-Item dist/TrofeoGlanceStudio/* dist/TrofeoGlance -Recurse -Force
+          Copy-Item README.md, config.json dist/TrofeoGlance -Force
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag) { $tag = "v2.1.0" }
+          Compress-Archive -Path dist/TrofeoGlance/* -DestinationPath "dist/TrofeoGlance-$tag-win64.zip" -CompressionLevel Optimal
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/TrofeoGlance-*-win64.zip
+
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: brew install libusb
+      - run: pip install -r requirements.txt
+      - run: |
+          chmod +x packaging/build_macos.sh packaging/install_macos.command
+          bash packaging/build_macos.sh
+          TAG="${{ github.ref_name }}"
+          TAG="${TAG:-v2.1.0}"
+          cd dist/TrofeoGlance-macOS
+          ditto -c -k --sequesterRsrc --keepParent . "../TrofeoGlance-${TAG}-macos-arm64.zip"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/TrofeoGlance-*-macos-arm64.zip

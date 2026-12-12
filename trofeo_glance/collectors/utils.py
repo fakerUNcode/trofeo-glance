@@ -61,7 +61,7 @@ _CMDLINE_CACHE_LIST: list[tuple[str, str]] = []
 
 
 def running_process_names() -> set[str]:
-    """Return lowercase process image names cached for 1.5s."""
+    """Return lowercase process image names cached for 1.5s (Windows + macOS/POSIX)."""
     global _PROC_CACHE_TS, _PROC_CACHE_SET
     now = time.time()
     if now - _PROC_CACHE_TS < 1.5 and _PROC_CACHE_SET:
@@ -81,13 +81,23 @@ def running_process_names() -> set[str]:
                     names.add(img)
         except Exception:
             pass
+    else:
+        try:
+            out = subprocess.check_output(["ps", "-eo", "comm="], text=True, timeout=2)
+            for line in out.splitlines():
+                nm = Path(line.strip()).name.lower()
+                if nm:
+                    names.add(nm)
+                    names.add(nm + ".exe")
+        except Exception:
+            pass
     _PROC_CACHE_TS = now
     _PROC_CACHE_SET = names
     return names
 
 
 def running_process_cmdlines() -> list[tuple[str, str]]:
-    """Return [(lowercase_name, lowercase_cmdline), ...] cached for 4.0s for CLI agent matching."""
+    """Return [(lowercase_name, lowercase_cmdline), ...] cached for 4.0s (Windows + macOS/POSIX)."""
     global _CMDLINE_CACHE_TS, _CMDLINE_CACHE_LIST
     now = time.time()
     if now - _CMDLINE_CACHE_TS < 4.0 and _CMDLINE_CACHE_LIST:
@@ -110,6 +120,15 @@ def running_process_cmdlines() -> list[tuple[str, str]]:
                 if "\t" in line:
                     nm, cmd = line.split("\t", 1)
                     items.append((nm.strip().lower(), cmd.strip().lower()))
+        except Exception:
+            pass
+    else:
+        try:
+            out = subprocess.check_output(["ps", "-eo", "comm=,args="], text=True, timeout=2)
+            for line in out.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) == 2:
+                    items.append((Path(parts[0]).name.lower(), parts[1].lower()))
         except Exception:
             pass
     _CMDLINE_CACHE_TS = now

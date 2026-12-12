@@ -130,6 +130,11 @@ def run_daemon(
 
     def _launch_studio() -> None:
         if getattr(sys, "frozen", False):
+            if sys.platform == "darwin":
+                app_path = Path(sys.executable).resolve().parent.parent.parent / "TrofeoGlanceStudio.app"
+                if app_path.exists():
+                    subprocess.Popen(["open", str(app_path)])
+                    return
             st_exe = Path(sys.executable).parent / "TrofeoGlanceStudio.exe"
             if st_exe.exists():
                 subprocess.Popen([str(st_exe)])
@@ -138,7 +143,7 @@ def run_daemon(
 
         webbrowser.open(f"http://{cfg.http_host}:{cfg.http_port}/")
 
-    if with_tray and os.name == "nt":
+    if with_tray and (os.name == "nt" or sys.platform == "darwin"):
         threading.Thread(
             target=_create_tray_icon,
             args=(stop_event.set, _launch_studio),

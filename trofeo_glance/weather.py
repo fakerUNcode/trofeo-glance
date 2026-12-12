@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 from typing import Optional
@@ -218,7 +219,9 @@ class WeatherService:
             self._wake.clear()
 
     def _geolocate_windows_gps(self) -> Optional[tuple[str, float, float]]:
-        """Query Windows native Location / GPS sensor via .NET GeoCoordinateWatcher."""
+        """Query OS native Location / GPS sensor (Windows GeoCoordinateWatcher or macOS CoreLocation)."""
+        if sys.platform == "darwin":
+            return self._geolocate_macos_gps()
         if os.name != "nt":
             return None
         ps_script = (
@@ -253,6 +256,23 @@ class WeatherService:
         except Exception as exc:
             log.debug("Windows GPS unavailable: %s", exc)
             return None
+
+    def _geolocate_macos_gps(self) -> Optional[tuple[str, float, float]]:
+        """Query macOS CoreLocation if CoreLocationCLI or swift helper is available."""
+        try:
+            out = subprocess.check_output(
+                ["CoreLocationCLI", "-format", "%latitude,%longitude", "-once"],
+                text=True,
+                timeout=6,
+            ).strip()
+            if "," in out:
+                lat_s, lon_s = out.split(",", 1)
+                lat, lon = float(lat_s), float(lon_s)
+                city = self._reverse_geocode(lat, lon) or f"{lat:.2f}, {lon:.2f}"
+                return city, lat, lon
+        except Exception:
+            pass
+        return None
 
     def _reverse_geocode(self, lat: float, lon: float) -> Optional[str]:
         try:

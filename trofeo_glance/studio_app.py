@@ -23,12 +23,17 @@ def _ensure_daemon_running(host: str, port: int) -> None:
     if _daemon_alive(host, port):
         return
     if getattr(sys, "frozen", False):
-        daemon_exe = Path(sys.executable).parent / "TrofeoGlanceDaemon.exe"
-        if daemon_exe.exists():
-            subprocess.Popen(
-                [str(daemon_exe)],
-                creationflags=0x08000000 if os.name == "nt" else 0,
-            )
+        if sys.platform == "darwin":
+            d_bin = Path(sys.executable).resolve().parent.parent.parent / "TrofeoGlanceDaemon"
+            if d_bin.exists():
+                subprocess.Popen([str(d_bin)])
+        else:
+            daemon_exe = Path(sys.executable).parent / "TrofeoGlanceDaemon.exe"
+            if daemon_exe.exists():
+                subprocess.Popen(
+                    [str(daemon_exe)],
+                    creationflags=0x08000000,
+                )
     else:
         root = Path(__file__).resolve().parent.parent
         pyw = Path(sys.executable).with_name("pythonw.exe")

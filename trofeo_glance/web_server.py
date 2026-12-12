@@ -1,4 +1,4 @@
-"""Trofeo Glance Studio Web Server, Theme Previews, Pet Importer, and Autostart API."""
+"""Trofeo Glance v2.1 Studio Web Server, Live Widget Thumbnails, and Cross-Platform Autostart."""
 from __future__ import annotations
 
 import base64
@@ -8,11 +8,12 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable, Optional
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from PIL import Image
 
@@ -23,7 +24,7 @@ from .config import ConfigManager
 from .design_themes import get_design_theme, import_design_md_theme, list_all_themes
 from .models import DisplaySnapshot, WeatherInfo
 from .pet_engine import PetEngine
-from .renderer.canvas import render_frame
+from .renderer.canvas import render_frame, render_widget_thumbnail
 from .widgets import WIDGET_CATALOG
 
 
@@ -69,17 +70,23 @@ class FrameBuffer:
 def _autostart_target_cmd() -> str:
     if getattr(sys, "frozen", False):
         exe = Path(sys.executable)
-        daemon_exe = exe.parent / "TrofeoGlanceDaemon.exe"
+        daemon_exe = exe.parent / ("TrofeoGlanceDaemon" if sys.platform == "darwin" else "TrofeoGlanceDaemon.exe")
         if daemon_exe.exists():
-            return f'"{daemon_exe}"'
-        return f'"{exe}"'
+            return str(daemon_exe) if sys.platform == "darwin" else f'"{daemon_exe}"'
+        return str(exe) if sys.platform == "darwin" else f'"{exe}"'
     root = Path(__file__).resolve().parent.parent
     pyw = Path(sys.executable).with_name("pythonw.exe")
-    py = pyw if pyw.exists() else Path(sys.executable)
+    py = pyw if (os.name == "nt" and pyw.exists()) else Path(sys.executable)
     return f'"{py}" "{root / "run_daemon.py"}"'
 
 
+def _macos_plist_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / "com.trofeoglance.daemon.plist"
+
+
 def get_autostart_enabled() -> bool:
+    if sys.platform == "darwin":
+        return _macos_plist_path().exists()
     if os.name != "nt":
         return False
     try:
@@ -98,6 +105,29 @@ def get_autostart_enabled() -> bool:
 
 
 def set_autostart_enabled(enabled: bool) -> bool:
+    if sys.platform == "darwin":
+        plist = _macos_plist_path()
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        if enabled:
+            cmd = _autostart_target_cmd()
+            xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                '<plist version="1.0"><dict>\n'
+                '<key>Label</key><string>com.trofeoglance.daemon</string>\n'
+                f'<key>ProgramArguments</key><array><string>{cmd}</string></array>\n'
+                '<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n'
+                '</dict></plist>\n'
+            )
+            plist.write_text(xml, encoding="utf-8")
+            subprocess.run(["launchctl", "load", str(plist)], check=False)
+        else:
+            if plist.exists():
+                subprocess.run(["launchctl", "unload", str(plist)], check=False)
+                plist.unlink(missing_ok=True)
+        return get_autostart_enabled()
+
     if os.name != "nt":
         return False
     import winreg
@@ -123,205 +153,195 @@ _STUDIO_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Trofeo Glance Studio · 利民 9.16 设计工坊</title>
+<title>Trofeo Glance Studio</title>
 <style>
-  :root { --bg:#e9eae6; --glass:rgba(255,255,255,0.74); --solid:#ffffff; --border:rgba(255,255,255,0.9); --line:#d8dce2; --ink:#1e2328; --muted:#5f666f; --accent:#1a73e8; --ok:#188038; --warn:#ea580c; }
-  * { box-sizing:border-box; font-family:"Microsoft YaHei UI","Segoe UI",sans-serif; }
+  :root { --bg:#e9eae6; --glass:rgba(255,255,255,0.74); --border:rgba(255,255,255,0.92); --line:#d8dce2; --ink:#1e2328; --muted:#5f666f; --accent:#1a73e8; --ok:#188038; --warn:#ea580c; }
+  * { box-sizing:border-box; font-family:"Microsoft YaHei UI","PingFang SC","Segoe UI",sans-serif; }
   body { margin:0; background:radial-gradient(circle at 12% 10%, #dce4ed, transparent 45%), radial-gradient(circle at 88% 85%, #f3f1eb, transparent 50%), var(--bg); color:var(--ink); min-height:100vh; }
-  .shell { max-width:1340px; margin:0 auto; padding:18px 22px 28px; }
-  header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px; }
-  h1 { margin:0; font-size:20px; font-weight:700; display:flex; align-items:center; gap:10px; }
-  .pill { display:inline-flex; align-items:center; gap:8px; padding:7px 14px; border-radius:999px; background:var(--glass); backdrop-filter:blur(14px); border:1px solid var(--border); font-size:12px; color:var(--muted); box-shadow:0 4px 16px rgba(0,0,0,.05); }
-  .dot { width:9px; height:9px; border-radius:50%; background:var(--muted); }
+  .shell { max-width:1360px; margin:0 auto; padding:14px 20px 26px; }
+  header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
+  h1 { margin:0; font-size:18px; font-weight:700; letter-spacing:-0.01em; }
+  .pill { display:inline-flex; align-items:center; gap:7px; padding:6px 13px; border-radius:999px; background:var(--glass); backdrop-filter:blur(14px); border:1px solid var(--border); font-size:12px; color:var(--muted); }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--muted); }
   .dot.ok { background:var(--ok); } .dot.warn { background:var(--warn); }
-  .glass-card { background:var(--glass); backdrop-filter:blur(16px); border:1px solid var(--border); border-radius:20px; padding:16px; box-shadow:0 8px 28px rgba(30,35,40,.06); margin-bottom:14px; }
-  .preview-img { width:100%; height:auto; display:block; border-radius:14px; aspect-ratio:1920/462; object-fit:contain; background:#e4e5e0; box-shadow:inset 0 0 0 1px rgba(0,0,0,.05); }
-  .tabs { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; }
-  .tab-btn { padding:9px 18px; border-radius:12px; border:1px solid var(--line); background:rgba(255,255,255,0.65); color:var(--muted); font-weight:600; font-size:13px; cursor:pointer; transition:.15s; }
-  .tab-btn.active { background:var(--accent); color:#fff; border-color:var(--accent); box-shadow:0 4px 12px rgba(26,115,232,.25); }
+  .glass-card { background:var(--glass); backdrop-filter:blur(16px); border:1px solid var(--border); border-radius:18px; padding:14px; box-shadow:0 8px 24px rgba(30,35,40,.06); margin-bottom:12px; }
+  .preview-img { width:100%; height:auto; display:block; border-radius:12px; aspect-ratio:1920/462; object-fit:contain; background:#e4e5e0; }
+  .tabs { display:flex; gap:8px; margin-bottom:12px; }
+  .tab-btn { padding:8px 20px; border-radius:11px; border:1px solid var(--line); background:rgba(255,255,255,0.68); color:var(--muted); font-weight:600; font-size:13px; cursor:pointer; transition:.15s; }
+  .tab-btn.active { background:var(--accent); color:#fff; border-color:var(--accent); }
   .panel { display:none; } .panel.active { display:block; }
-  .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:14px; }
-  .subcard { background:rgba(255,255,255,0.62); border:1px solid var(--line); border-radius:16px; padding:14px; }
-  .subcard h3 { margin:0 0 10px; font-size:14px; }
-  label { display:block; font-size:12px; color:var(--muted); margin:9px 0 4px; }
-  input, select, button { font-family:inherit; font-size:13px; border-radius:10px; border:1px solid var(--line); padding:8px 11px; background:#fff; color:var(--ink); }
+  .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; }
+  .subcard { background:rgba(255,255,255,0.66); border:1px solid var(--line); border-radius:14px; padding:14px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:8px 0 4px; }
+  input, select, button { font-family:inherit; font-size:13px; border-radius:9px; border:1px solid var(--line); padding:7px 10px; background:#fff; color:var(--ink); }
   input[type=range] { padding:0; width:100%; accent-color:var(--accent); }
   .btn { cursor:pointer; font-weight:600; background:#f3f5f8; border:1px solid var(--line); transition:.15s; }
   .btn:hover { border-color:var(--accent); background:#e8f0fe; }
   .btn.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  /* Layout Builder */
-  .cols-board { display:flex; gap:12px; overflow-x:auto; padding:6px 2px; min-height:190px; }
-  .col-box { flex:1; min-width:220px; background:rgba(255,255,255,0.85); border:2px dashed #cfd6e0; border-radius:16px; padding:12px; cursor:grab; transition:.15s; }
-  .col-box.drag-over { border-color:var(--accent); background:#eff6ff; }
-  .mod-item { display:flex; justify-content:space-between; align-items:center; gap:6px; padding:8px 10px; margin-top:8px; background:#f4f6f9; border:1px solid #e1e5ec; border-radius:10px; font-size:12px; font-weight:600; }
-  .widget-lib { display:grid; grid-template-columns:repeat(auto-fill,minmax(185px,1fr)); gap:8px; margin-top:10px; }
-  .w-chip { padding:9px 11px; border-radius:12px; background:#fff; border:1px solid var(--line); cursor:pointer; text-align:left; transition:.15s; }
-  .w-chip:hover { border-color:var(--accent); transform:translateY(-1px); }
-  .w-chip small { display:block; color:var(--muted); font-size:11px; margin-top:2px; }
-  /* Themes Gallery */
-  .themes-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(290px,1fr)); gap:12px; margin-top:12px; }
-  .th-card { background:#fff; border:2px solid var(--line); border-radius:16px; padding:10px; cursor:pointer; transition:.15s; }
+
+  /* Columns & Direct Drag-Drop */
+  .cols-board { display:flex; gap:12px; overflow-x:auto; padding:4px 2px; min-height:176px; }
+  .col-box { flex:1; min-width:210px; background:rgba(255,255,255,0.88); border:2px dashed #c8d0dc; border-radius:14px; padding:10px; cursor:grab; transition:.15s; }
+  .col-box.drag-over { border-color:var(--accent); background:#e8f0fe; transform:scale(1.01); }
+  .mod-item { display:flex; justify-content:space-between; align-items:center; gap:6px; padding:7px 9px; margin-top:7px; background:#f2f5f9; border:1px solid #dfe5ee; border-radius:9px; font-size:12px; font-weight:600; cursor:grab; }
+
+  /* Widget Visual Thumbnail Picker (Zero Descriptions) */
+  .widget-lib { display:grid; grid-template-columns:repeat(auto-fill,minmax(178px,1fr)); gap:10px; margin-top:12px; }
+  .w-tile { background:#fff; border:1px solid var(--line); border-radius:13px; padding:7px; cursor:grab; transition:.15s; display:flex; flex-direction:column; gap:5px; user-select:none; }
+  .w-tile:hover { border-color:var(--accent); transform:translateY(-2px); box-shadow:0 6px 16px rgba(26,115,232,.14); }
+  .w-tile img { width:100%; aspect-ratio:2/1; border-radius:8px; object-fit:cover; display:block; background:#eef1f5; pointer-events:none; }
+  .w-tile span { font-size:12px; font-weight:700; text-align:center; color:var(--ink); }
+
+  /* Themes Gallery (Preview + Name + Swatches Only) */
+  .themes-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(275px,1fr)); gap:12px; margin-top:12px; }
+  .th-card { background:#fff; border:2px solid var(--line); border-radius:14px; padding:9px; cursor:pointer; transition:.15s; }
   .th-card.active { border-color:var(--accent); box-shadow:0 6px 18px rgba(26,115,232,.18); }
-  .th-card img { width:100%; border-radius:10px; aspect-ratio:1920/462; object-fit:cover; display:block; background:#e9eae6; }
-  .th-title { font-weight:700; font-size:13px; margin:8px 0 3px; }
-  .th-sub { font-size:11px; color:var(--muted); line-height:1.4; }
-  .swatches { display:flex; gap:5px; margin-top:7px; }
-  .sw { width:14px; height:14px; border-radius:50%; border:1px solid rgba(0,0,0,.1); }
-  /* Pet Studio */
-  .pet-card { display:inline-flex; flex-direction:column; align-items:center; gap:6px; padding:12px 16px; border-radius:14px; border:2px solid var(--line); background:#fff; cursor:pointer; }
+  .th-card img { width:100%; border-radius:8px; aspect-ratio:1920/462; object-fit:cover; display:block; background:#e9eae6; }
+  .th-foot { display:flex; justify-content:space-between; align-items:center; margin-top:8px; }
+  .th-title { font-weight:700; font-size:13px; }
+  .swatches { display:flex; gap:4px; }
+  .sw { width:12px; height:12px; border-radius:50%; border:1px solid rgba(0,0,0,.12); }
+
+  /* Pet */
+  .pet-card { display:inline-flex; flex-direction:column; align-items:center; gap:5px; padding:10px 14px; border-radius:13px; border:2px solid var(--line); background:#fff; cursor:pointer; }
   .pet-card.active { border-color:var(--accent); background:#eff6ff; }
 </style>
 </head>
 <body>
 <div class="shell">
   <header>
-    <h1>Trofeo Glance Studio · 利民 9.16 纵横视界控制与设计器</h1>
+    <h1>Trofeo Glance</h1>
     <div class="row">
-      <div class="pill"><span id="usbDot" class="dot"></span><span id="usbText">检测硬件中…</span></div>
-      <button class="btn" onclick="stepCarousel(-1)">◀ 上一项</button>
-      <button class="btn" onclick="stepCarousel(1)">下一项 ▶</button>
-      <button class="btn" id="demoBtn" onclick="toggleDemo()">切换演示数据</button>
+      <div class="pill"><span id="usbDot" class="dot"></span><span id="usbText">检测中</span></div>
+      <button class="btn" onclick="stepCarousel(-1)">◀</button>
+      <button class="btn" onclick="stepCarousel(1)">▶</button>
+      <button class="btn" id="demoBtn" onclick="toggleDemo()">演示</button>
     </div>
   </header>
 
   <div class="glass-card">
-    <img id="preview" class="preview-img" src="/frame.jpg" alt="1920x462 Live Preview" />
+    <img id="preview" class="preview-img" src="/frame.jpg" alt="Preview" />
   </div>
 
   <div class="tabs">
-    <button class="tab-btn active" onclick="openTab('tabLayout', this)">自由拖拽布局 & 24+ 模块</button>
-    <button class="tab-btn" onclick="openTab('tabThemes', this)">awesome-design-md 主题预览</button>
-    <button class="tab-btn" onclick="openTab('tabPets', this)">桌面宠物 (佐仓双叶 / 导入)</button>
-    <button class="tab-btn" onclick="openTab('tabHardware', this)">亮度 · 免软件自启 · 推送</button>
+    <button class="tab-btn active" onclick="openTab('tabLayout', this)">布局</button>
+    <button class="tab-btn" onclick="openTab('tabThemes', this)">主题</button>
+    <button class="tab-btn" onclick="openTab('tabPets', this)">宠物</button>
+    <button class="tab-btn" onclick="openTab('tabHardware', this)">设置</button>
   </div>
 
-  <!-- Tab 1: Layout & 24+ Widgets -->
+  <!-- Tab 1: Direct Drag-and-Drop Layout -->
   <div id="tabLayout" class="panel active glass-card">
     <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-      <b>分栏拖动与垂直分割布局（拖动列标题排序，滑动调节分屏比例）</b>
       <div class="row">
-        <button class="btn" onclick="addColumn()">+ 新增分栏</button>
-        <button class="btn" onclick="resetDefaultLayout()">恢复默认三栏</button>
-        <button class="btn primary" onclick="saveLayout()">应用布局到屏幕</button>
+        <button class="btn" onclick="addColumn()">+ 分栏</button>
+        <button class="btn" onclick="resetDefaultLayout()">重置</button>
+        <button class="btn primary" onclick="saveLayout()">应用</button>
+      </div>
+      <div class="row" style="font-size:12px;color:var(--muted);">
+        <span>目标栏</span>
+        <select id="targetColSel" style="width:auto;"></select>
       </div>
     </div>
     <div id="colsBoard" class="cols-board"></div>
-    <h3 style="margin:14px 0 4px;font-size:14px;">24+ 内置功能信息流模块（点击即可添加到当前选中分栏，最多支持每栏上下 2 个模块）</h3>
-    <div class="row" style="margin-bottom:6px;font-size:12px;color:var(--muted);">
-      当前目标分栏：<select id="targetColSel" style="width:auto;"></select>
-    </div>
     <div id="widgetLib" class="widget-lib"></div>
   </div>
 
-  <!-- Tab 2: VoltAgent/awesome-design-md Theme Gallery -->
+  <!-- Tab 2: Themes -->
   <div id="tabThemes" class="panel glass-card">
-    <div class="row" style="justify-content:space-between;">
-      <div>
-        <b>内置 VoltAgent/awesome-design-md 精选设计主题与实时缩略图</b>
-        <div style="font-size:12px;color:var(--muted);margin-top:2px;">水泥白磨砂匹配利民白色喷漆外壳；任务状态字色永远保持独立高对比不变。</div>
-      </div>
-      <div class="row">
-        <input id="mdSlug" placeholder="输入 slug 如 linear.app / raycast" style="width:230px;" />
-        <button class="btn primary" onclick="importDesignMd()">在线导入 DESIGN.md</button>
-      </div>
+    <div class="row" style="justify-content:flex-end;">
+      <input id="mdSlug" placeholder="awesome-design-md slug" style="width:220px;" />
+      <button class="btn primary" onclick="importDesignMd()">导入</button>
     </div>
     <div id="themesGrid" class="themes-grid"></div>
   </div>
 
-  <!-- Tab 3: Pet Studio -->
+  <!-- Tab 3: Pets -->
   <div id="tabPets" class="panel glass-card">
     <div class="grid2">
       <div class="subcard">
-        <h3>已加载宠物（默认：佐仓双叶 Futaba Sakura）</h3>
         <div id="petsList" class="row"></div>
-        <label>宠物嵌入位置</label>
+        <label>位置</label>
         <select id="petPos" onchange="savePetCfg()">
-          <option value="agent_br">智能体舞台右下角（默认）</option>
-          <option value="board_br">Board 看板右下角</option>
-          <option value="clock_br">时钟区域右下角</option>
-          <option value="dedicated">使用独立宠物模块槽 (pet_companion)</option>
-          <option value="hidden">隐藏宠物</option>
+          <option value="agent_br">智能体右下角</option>
+          <option value="board_br">Board 右下角</option>
+          <option value="clock_br">时钟右下角</option>
+          <option value="dedicated">独立模块</option>
+          <option value="hidden">隐藏</option>
         </select>
-        <label>宠物缩放比例：<span id="petScaleLbl">1.0x</span></label>
+        <label>缩放 <span id="petScaleLbl">1.0x</span></label>
         <input id="petScale" type="range" min="0.5" max="1.6" step="0.1" value="1.0" oninput="document.getElementById('petScaleLbl').textContent=this.value+'x'" onchange="savePetCfg()" />
       </div>
       <div class="subcard">
-        <h3>傻瓜式宠物导入（支持 PetDex 链接或本地图片/ZIP）</h3>
-        <label>方式 A：粘贴 PetDex 链接一键导入（如 https://petdex.dev/zh/pets/spritesheet-3）</label>
+        <label>PetDex URL</label>
         <div class="row">
           <input id="petUrl" placeholder="https://petdex.dev/zh/pets/..." style="flex:1;" />
-          <button class="btn primary" onclick="importPetUrl()">下载导入</button>
+          <button class="btn primary" onclick="importPetUrl()">导入</button>
         </div>
-        <label>方式 B：直接选择本地 .zip / .webp / .gif / .png 文件</label>
+        <label>本地 .zip / .webp / .gif / .png</label>
         <div class="row">
           <input id="petFile" type="file" accept=".zip,.webp,.gif,.png" style="flex:1;" />
-          <button class="btn primary" onclick="uploadPetFile()">上传启用</button>
+          <button class="btn primary" onclick="uploadPetFile()">上传</button>
         </div>
         <div id="petMsg" style="font-size:12px;color:var(--ok);margin-top:8px;"></div>
       </div>
     </div>
   </div>
 
-  <!-- Tab 4: Hardware, Brightness, Autostart & Push -->
+  <!-- Tab 4: Settings -->
   <div id="tabHardware" class="panel glass-card">
     <div class="grid2">
       <div class="subcard">
-        <h3>硬件亮度 · 磨砂玻璃 · 免软件关闭后继续生效</h3>
-        <label>屏幕亮度：<span id="briLbl">100%</span></label>
+        <label>亮度 <span id="briLbl">100%</span></label>
         <input id="brightness" type="range" min="15" max="100" step="5" value="100" oninput="document.getElementById('briLbl').textContent=this.value+'%'" onchange="saveHwCfg()" />
-        <label>磨砂玻璃模糊度：<span id="blurLbl">12px</span></label>
+        <label>磨砂 <span id="blurLbl">12px</span></label>
         <input id="frost_blur" type="range" min="0" max="24" step="2" value="12" oninput="document.getElementById('blurLbl').textContent=this.value+'px'" onchange="saveHwCfg()" />
-        <label>玻璃透明度：<span id="opacLbl">74%</span></label>
+        <label>透明度 <span id="opacLbl">74%</span></label>
         <input id="frost_opacity" type="range" min="40" max="95" step="2" value="74" oninput="document.getElementById('opacLbl').textContent=this.value+'%'" onchange="saveHwCfg()" />
-        <div class="row" style="margin-top:8px;">
+        <div class="row" style="margin-top:6px;">
           <div style="flex:1">
-            <label>屏幕方向</label>
+            <label>方向</label>
             <select id="rotation" onchange="saveHwCfg()">
-              <option value="auto">自动 (Auto)</option>
+              <option value="auto">自动</option>
               <option value="0">0°</option><option value="180">180°</option>
               <option value="90">90°</option><option value="270">270°</option>
             </select>
           </div>
           <div style="flex:1">
-            <label>轮播间隔（秒）</label>
+            <label>轮播 (s)</label>
             <input id="carousel_interval_s" type="number" min="3" max="120" value="10" onchange="saveHwCfg()" />
           </div>
         </div>
-        <label>天气城市（留空自动调用电脑 GPS 定位）</label>
+        <label>天气城市 (空=GPS)</label>
         <div class="row">
-          <input id="weather_city" placeholder="留空使用 Windows GPS" style="flex:1;" />
+          <input id="weather_city" placeholder="GPS 自动" style="flex:1;" />
           <button class="btn primary" onclick="saveHwCfg()">保存</button>
         </div>
-        <div style="margin-top:14px;padding:12px;border-radius:12px;background:#eef4ff;border:1px solid #c7dafc;font-size:12px;line-height:1.6;">
-          <div class="row" style="justify-content:space-between;">
-            <b>关闭软件后继续生效 & 开机静默自启</b>
-            <button id="autoStartBtn" class="btn primary" onclick="toggleAutostart()">检测中…</button>
-          </div>
-          <div style="color:var(--muted);margin-top:6px;">
-            注：利民 9.16 硬件固件断帧约 2~3 秒后会回退原厂 Logo。本软件已将渲染与 USB 通信拆分为静默后台守护进程（无需装第三方驱动，直接走 Windows 原生 WinUSB），开启后即使关掉本 GUI 窗口或重启电脑，屏幕依然保持你的最新布局与显示。
-          </div>
+        <div class="row" style="margin-top:12px;justify-content:space-between;">
+          <span style="font-size:12px;font-weight:600;">开机静默自启</span>
+          <button id="autoStartBtn" class="btn primary" onclick="toggleAutostart()">...</button>
         </div>
       </div>
+
       <div class="subcard">
-        <h3>外部智能体 / 多项目同步与 InfoPanel 桥接</h3>
-        <label>HTTP Image 画面流（供 InfoPanel 或浏览器调用）：</label>
-        <input id="bridgeUrl" readonly onclick="this.select()" />
-        <label>测试双项目 1:1 分屏 / 多项目滚动推送</label>
-        <div class="row" style="margin-top:6px;">
+        <label>HTTP Image</label>
+        <input id="bridgeUrl" readonly onclick="this.select()" style="width:100%;" />
+        <label>推送项目</label>
+        <div class="row">
           <select id="pProv" style="flex:1;"></select>
           <select id="pStatus" style="flex:1;">
-            <option value="working">进行中 (on it.)</option>
-            <option value="needs_approval">等你批准 (your turn.)</option>
-            <option value="needs_input">等你回复 (over to you.)</option>
-            <option value="error">需要检查 (check.)</option>
-            <option value="done">已完成 (all set.)</option>
+            <option value="working">on it.</option>
+            <option value="needs_approval">your turn.</option>
+            <option value="needs_input">over to you.</option>
+            <option value="error">check.</option>
+            <option value="done">all set.</option>
           </select>
         </div>
-        <input id="pProj" placeholder="项目名称（如 payment-service）" value="payment-service" style="margin-top:8px;width:100%;" />
-        <input id="pPrompt" placeholder="重要提示词" value="正在完成 Stripe 异步回调幂等校验…" style="margin-top:8px;width:100%;" />
+        <input id="pProj" value="payment-service" style="margin-top:8px;width:100%;" />
+        <input id="pPrompt" value="正在执行接口测试…" style="margin-top:8px;width:100%;" />
         <div class="row" style="margin-top:10px;">
-          <button class="btn primary" onclick="pushTestAgent()">推送测试项目</button>
+          <button class="btn primary" onclick="pushTestAgent()">推送</button>
         </div>
       </div>
     </div>
@@ -334,6 +354,7 @@ let curCfg = {};
 let curLayout = [];
 let widgetCatalog = [];
 let themesLoaded = false;
+let dragPayload = null; // {kind:'new_widget', type, title} | {kind:'col', colIdx} | {kind:'mod', colIdx, modIdx}
 
 function openTab(id, btn) {
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -348,14 +369,15 @@ async function loadState() {
     const r = await fetch('/api/state');
     const s = await r.json();
     document.getElementById('usbDot').className = 'dot ' + (s.usb_connected ? 'ok' : 'warn');
-    document.getElementById('usbText').textContent = s.usb_status_text || '预览模式';
+    document.getElementById('usbText').textContent = s.usb_connected ? '已连接' : '预览';
     if (s.config && !curCfg.theme) {
       curCfg = s.config;
       curLayout = JSON.parse(JSON.stringify(curCfg.layout || []));
       syncFormFromCfg();
       renderColsBoard();
+      renderWidgetLib();
     }
-    document.getElementById('demoBtn').textContent = (s.demo_mode ? '退出演示模式' : '开启演示模式');
+    document.getElementById('demoBtn').textContent = s.demo_mode ? '实况' : '演示';
   } catch (e) {}
 }
 
@@ -379,61 +401,98 @@ async function loadWidgets() {
   const r = await fetch('/api/widgets');
   const d = await r.json();
   widgetCatalog = d.widgets || [];
+  renderWidgetLib();
+  renderColsBoard();
+}
+
+function renderWidgetLib() {
   const lib = document.getElementById('widgetLib');
+  if (!lib || !widgetCatalog.length) return;
+  const th = encodeURIComponent(curCfg.theme || 'cement_frost');
   lib.innerHTML = '';
   widgetCatalog.forEach(w => {
-    const b = document.createElement('button');
-    b.className = 'w-chip';
-    b.innerHTML = `<b>${w.name}</b><small>${w.category} · ${w.description}</small>`;
-    b.onclick = () => addWidgetToSelectedCol(w.widget_type, w.name);
-    lib.appendChild(b);
+    const tile = document.createElement('div');
+    tile.className = 'w-tile';
+    tile.draggable = true;
+    tile.ondragstart = (e) => {
+      dragPayload = {kind: 'new_widget', type: w.widget_type, title: w.name};
+      e.dataTransfer.effectAllowed = 'copy';
+      e.dataTransfer.setData('text/plain', w.widget_type);
+    };
+    tile.onclick = () => addWidgetToCol(Number(document.getElementById('targetColSel').value || 0), w.widget_type, w.name);
+    tile.innerHTML = `<img src="/api/widget-preview/${encodeURIComponent(w.widget_type)}.jpg?theme=${th}" loading="lazy" alt="${w.name}" /><span>${w.name}</span>`;
+    lib.appendChild(tile);
   });
 }
 
-let dragColIdx = -1;
 function renderColsBoard() {
   const board = document.getElementById('colsBoard');
   const sel = document.getElementById('targetColSel');
   const prevSel = sel.value || '0';
   board.innerHTML = '';
   sel.innerHTML = '';
+
   curLayout.forEach((col, ci) => {
     const opt = document.createElement('option');
     opt.value = String(ci);
-    opt.textContent = `第 ${ci + 1} 栏 (${Math.round((col.weight || 0.25)*100)}%)`;
+    opt.textContent = `#${ci + 1}`;
     sel.appendChild(opt);
 
     const box = document.createElement('div');
     box.className = 'col-box';
     box.draggable = true;
-    box.ondragstart = () => { dragColIdx = ci; };
+    box.ondragstart = (e) => {
+      if (!dragPayload) dragPayload = {kind: 'col', colIdx: ci};
+      e.dataTransfer.setData('text/plain', 'col:' + ci);
+    };
+    box.ondragend = () => { dragPayload = null; };
     box.ondragover = (e) => { e.preventDefault(); box.classList.add('drag-over'); };
     box.ondragleave = () => box.classList.remove('drag-over');
     box.ondrop = (e) => {
-      e.preventDefault(); box.classList.remove('drag-over');
-      if (dragColIdx >= 0 && dragColIdx !== ci) {
-        const moved = curLayout.splice(dragColIdx, 1)[0];
+      e.preventDefault();
+      box.classList.remove('drag-over');
+      if (!dragPayload) return;
+      if (dragPayload.kind === 'new_widget') {
+        addWidgetToCol(ci, dragPayload.type, dragPayload.title);
+      } else if (dragPayload.kind === 'col' && dragPayload.colIdx !== ci) {
+        const moved = curLayout.splice(dragPayload.colIdx, 1)[0];
         curLayout.splice(ci, 0, moved);
         renderColsBoard();
+        saveLayout();
+      } else if (dragPayload.kind === 'mod') {
+        const srcCol = curLayout[dragPayload.colIdx];
+        const m = srcCol.modules.splice(dragPayload.modIdx, 1)[0];
+        if ((col.modules || []).length >= 2) col.modules.shift();
+        col.modules.push(m);
+        renderColsBoard();
+        saveLayout();
       }
+      dragPayload = null;
     };
+
     const wPct = Math.round((col.weight || 0.25) * 100);
     box.innerHTML = `
       <div class="row" style="justify-content:space-between;">
-        <b>:: 第 ${ci + 1} 栏</b>
-        <button class="btn" style="padding:2px 8px;font-size:11px;" onclick="removeCol(${ci})">删栏</button>
+        <b>#${ci + 1} · ${wPct}%</b>
+        <button class="btn" style="padding:2px 8px;font-size:11px;" onclick="removeCol(${ci})">✕</button>
       </div>
-      <label>宽度比例 (${wPct}%)</label>
-      <input type="range" min="12" max="70" value="${wPct}" oninput="curLayout[${ci}].weight=this.value/100;this.previousElementSibling.textContent='宽度比例 ('+this.value+'%)'" />
+      <input type="range" min="12" max="70" value="${wPct}" style="margin-top:6px;" oninput="curLayout[${ci}].weight=this.value/100;this.previousElementSibling.firstElementChild.textContent='#${ci+1} · '+this.value+'%'" onchange="saveLayout()" />
     `;
     (col.modules || []).forEach((m, mi) => {
       const meta = widgetCatalog.find(w => w.widget_type === m.type);
       const item = document.createElement('div');
       item.className = 'mod-item';
+      item.draggable = true;
+      item.ondragstart = (e) => {
+        e.stopPropagation();
+        dragPayload = {kind: 'mod', colIdx: ci, modIdx: mi};
+        e.dataTransfer.setData('text/plain', m.type);
+      };
+      item.ondragend = () => { dragPayload = null; };
       item.innerHTML = `<span>${meta ? meta.name : m.type}</span>
         <span>
-          ${mi > 0 ? `<button class="btn" style="padding:2px 6px;" onclick="moveMod(${ci},${mi},-1)">↑</button>` : ''}
-          <button class="btn" style="padding:2px 6px;" onclick="removeMod(${ci},${mi})">✕</button>
+          ${mi > 0 ? `<button class="btn" style="padding:1px 6px;" onclick="moveMod(${ci},${mi},-1)">↑</button>` : ''}
+          <button class="btn" style="padding:1px 6px;" onclick="removeMod(${ci},${mi})">✕</button>
         </span>`;
       box.appendChild(item);
     });
@@ -443,17 +502,18 @@ function renderColsBoard() {
 }
 
 function addColumn() {
-  if (curLayout.length >= 4) return alert('建议最多分 4 栏以保证清晰阅读');
+  if (curLayout.length >= 4) return;
   curLayout.push({id: 'col_' + Date.now(), weight: 0.25, modules: [{type: 'cpu_monitor'}]});
   renderColsBoard();
+  saveLayout();
 }
 function removeCol(ci) {
   if (curLayout.length <= 1) return;
   curLayout.splice(ci, 1);
   renderColsBoard();
+  saveLayout();
 }
-function addWidgetToSelectedCol(wtype, title) {
-  const ci = Number(document.getElementById('targetColSel').value || 0);
+function addWidgetToCol(ci, wtype, title) {
   const col = curLayout[ci];
   if (!col) return;
   if ((col.modules || []).length >= 2) col.modules.shift();
@@ -465,10 +525,12 @@ function moveMod(ci, mi, d) {
   const mods = curLayout[ci].modules;
   const t = mods[mi]; mods[mi] = mods[mi + d]; mods[mi + d] = t;
   renderColsBoard();
+  saveLayout();
 }
 function removeMod(ci, mi) {
   curLayout[ci].modules.splice(mi, 1);
   renderColsBoard();
+  saveLayout();
 }
 async function resetDefaultLayout() {
   const r = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({reset_layout:true})});
@@ -476,9 +538,7 @@ async function resetDefaultLayout() {
   curCfg = d.config; curLayout = JSON.parse(JSON.stringify(curCfg.layout));
   renderColsBoard();
 }
-async function saveLayout() {
-  await patchConfig({layout: curLayout});
-}
+async function saveLayout() { await patchConfig({layout: curLayout}); }
 
 async function loadThemes() {
   const r = await fetch('/api/themes');
@@ -490,18 +550,20 @@ async function loadThemes() {
     card.className = 'th-card' + (curCfg.theme === t.theme_id ? ' active' : '');
     card.innerHTML = `
       <img src="/api/theme-preview/${encodeURIComponent(t.theme_id)}.jpg" loading="lazy" alt="${t.name}" />
-      <div class="th-title">${t.name}</div>
-      <div class="th-sub">${t.subtitle}</div>
-      <div class="swatches">
-        <span class="sw" style="background:${t.bg}"></span>
-        <span class="sw" style="background:${t.card}"></span>
-        <span class="sw" style="background:${t.accent_primary}"></span>
-        <span class="sw" style="background:${t.ink_primary}"></span>
+      <div class="th-foot">
+        <span class="th-title">${t.name}</span>
+        <span class="swatches">
+          <span class="sw" style="background:${t.bg}"></span>
+          <span class="sw" style="background:${t.card}"></span>
+          <span class="sw" style="background:${t.accent_primary}"></span>
+          <span class="sw" style="background:${t.ink_primary}"></span>
+        </span>
       </div>`;
     card.onclick = async () => {
       await patchConfig({theme: t.theme_id});
       document.querySelectorAll('.th-card').forEach(c => c.classList.remove('active'));
       card.classList.add('active');
+      renderWidgetLib();
     };
     grid.appendChild(card);
   });
@@ -512,8 +574,7 @@ async function importDesignMd() {
   if (!slug) return;
   const r = await fetch('/api/themes/import', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({slug})});
   const d = await r.json();
-  if (d.ok) { await patchConfig({theme: d.theme.theme_id}); loadThemes(); }
-  else alert(d.error || '导入失败');
+  if (d.ok) { await patchConfig({theme: d.theme.theme_id}); loadThemes(); renderWidgetLib(); }
 }
 
 async function loadPets() {
@@ -524,7 +585,7 @@ async function loadPets() {
   (d.pets || []).forEach(p => {
     const c = document.createElement('div');
     c.className = 'pet-card' + ((curCfg.pet_id || 'default_futaba') === p.pet_id ? ' active' : '');
-    c.innerHTML = `<img src="${p.preview_url}" style="height:64px;width:auto;" /><b style="font-size:12px;">${p.display_name}</b>`;
+    c.innerHTML = `<img src="${p.preview_url}" style="height:60px;width:auto;" /><b style="font-size:12px;">${p.display_name}</b>`;
     c.onclick = async () => { await patchConfig({pet_id: p.pet_id}); loadPets(); };
     list.appendChild(c);
   });
@@ -535,11 +596,10 @@ async function savePetCfg() {
 async function importPetUrl() {
   const u = document.getElementById('petUrl').value.trim();
   if (!u) return;
-  document.getElementById('petMsg').textContent = '正在下载并解析宠物包…';
   const r = await fetch('/api/pets/import', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({url:u})});
   const d = await r.json();
-  if (d.ok) { document.getElementById('petMsg').textContent = '导入成功：' + d.pet.display_name; await patchConfig({pet_id:d.pet.pet_id}); loadPets(); }
-  else document.getElementById('petMsg').textContent = d.error || '导入失败';
+  if (d.ok) { document.getElementById('petMsg').textContent = d.pet.display_name; await patchConfig({pet_id:d.pet.pet_id}); loadPets(); }
+  else document.getElementById('petMsg').textContent = d.error || 'ERR';
 }
 async function uploadPetFile() {
   const inp = document.getElementById('petFile');
@@ -550,8 +610,8 @@ async function uploadPetFile() {
     const b64 = reader.result.split(',')[1];
     const r = await fetch('/api/pets/import', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename:f.name, data_b64:b64})});
     const d = await r.json();
-    if (d.ok) { document.getElementById('petMsg').textContent = '已启用：' + d.pet.display_name; await patchConfig({pet_id:d.pet.pet_id}); loadPets(); }
-    else document.getElementById('petMsg').textContent = d.error || '导入失败';
+    if (d.ok) { document.getElementById('petMsg').textContent = d.pet.display_name; await patchConfig({pet_id:d.pet.pet_id}); loadPets(); }
+    else document.getElementById('petMsg').textContent = d.error || 'ERR';
   };
   reader.readAsDataURL(f);
 }
@@ -576,8 +636,7 @@ async function patchConfig(patch) {
 async function refreshAutostart() {
   const r = await fetch('/api/autostart');
   const d = await r.json();
-  const btn = document.getElementById('autoStartBtn');
-  btn.textContent = d.enabled ? '✓ 已开启开机自启 (点击关闭)' : '开启开机静默自启';
+  document.getElementById('autoStartBtn').textContent = d.enabled ? '✓ 已开启' : '开启';
 }
 async function toggleAutostart() {
   const r = await fetch('/api/autostart');
@@ -585,13 +644,8 @@ async function toggleAutostart() {
   await fetch('/api/autostart', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({enabled:!d.enabled})});
   refreshAutostart();
 }
-async function toggleDemo() {
-  await patchConfig({demo_mode: !curCfg.demo_mode});
-  loadState();
-}
-async function stepCarousel(delta) {
-  await fetch(delta > 0 ? '/api/carousel/next' : '/api/carousel/prev', {method:'POST'});
-}
+async function toggleDemo() { await patchConfig({demo_mode: !curCfg.demo_mode}); loadState(); }
+async function stepCarousel(delta) { await fetch(delta > 0 ? '/api/carousel/next' : '/api/carousel/prev', {method:'POST'}); }
 
 async function loadAgentsSelect() {
   const r = await fetch('/api/supported-agents');
@@ -616,8 +670,8 @@ async function pushTestAgent() {
       task_title: proj,
       important_prompt: document.getElementById('pPrompt').value,
       step_count: 12,
-      current_step_label: 'Step 12 · 运行中',
-      quota: {has_limit:true, quota_5h:79, quota_7d:62, reset_5h:'3h 10m 后重置', reset_7d:'4天 1时 后重置'}
+      current_step_label: 'Step 12',
+      quota: {has_limit:true, quota_5h:79, quota_7d:62, reset_5h:'3h 10m', reset_7d:'4天 1时'}
     })
   });
 }
@@ -694,11 +748,12 @@ def start_web_server(
 ) -> ThreadingHTTPServer:
     """Create and start the background ThreadingHTTPServer."""
     pe = pet_engine or PetEngine()
-    preview_cache: dict[str, bytes] = {}
+    theme_preview_cache: dict[str, bytes] = {}
+    widget_preview_cache: dict[tuple[str, str], bytes] = {}
 
     def _render_theme_thumb(theme_id: str) -> bytes:
-        if theme_id in preview_cache:
-            return preview_cache[theme_id]
+        if theme_id in theme_preview_cache:
+            return theme_preview_cache[theme_id]
         now = time.time()
         demo = build_demo_agents(now=now)[:2]
         wx = WeatherInfo(city="杭州市", temp_c=14.0, temp_min_c=9.0, temp_max_c=17.0, condition_zh="晴间多云", icon_key="partly_cloudy", location_source="gps", updated_at=now)
@@ -708,7 +763,20 @@ def start_web_server(
         buf = io.BytesIO()
         small.save(buf, format="JPEG", quality=84)
         data = buf.getvalue()
-        preview_cache[theme_id] = data
+        theme_preview_cache[theme_id] = data
+        return data
+
+    def _render_widget_thumb(wtype: str, theme_id: str) -> bytes:
+        key = (theme_id, wtype)
+        if key in widget_preview_cache:
+            return widget_preview_cache[key]
+        img = render_widget_thumbnail(wtype, theme_name=theme_id, pet_engine=pe)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        data = buf.getvalue()
+        if len(widget_preview_cache) > 200:
+            widget_preview_cache.clear()
+        widget_preview_cache[key] = data
         return data
 
     class Handler(BaseHTTPRequestHandler):
@@ -739,7 +807,10 @@ def start_web_server(
             return data if isinstance(data, dict) else {}
 
         def do_GET(self) -> None:  # noqa: N802
-            path = self.path.split("?", 1)[0]
+            parts = self.path.split("?", 1)
+            path = parts[0]
+            qs = parse_qs(parts[1]) if len(parts) > 1 else {}
+
             if path == "/":
                 self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", _STUDIO_HTML.encode("utf-8"))
             elif path == "/frame.jpg":
@@ -759,15 +830,13 @@ def start_web_server(
                 state["config"] = config_mgr.to_dict()
                 self._send_json(HTTPStatus.OK, state)
             elif path == "/api/widgets":
-                self._send_json(
-                    HTTPStatus.OK,
-                    {"widgets": [w.__dict__ for w in WIDGET_CATALOG]},
-                )
+                self._send_json(HTTPStatus.OK, {"widgets": [w.__dict__ for w in WIDGET_CATALOG]})
+            elif path.startswith("/api/widget-preview/") and path.endswith(".jpg"):
+                wtype = unquote(path[len("/api/widget-preview/") : -4])
+                tid = (qs.get("theme") or [config_mgr.get().theme])[0]
+                self._send_bytes(HTTPStatus.OK, "image/jpeg", _render_widget_thumb(wtype, tid))
             elif path == "/api/themes":
-                self._send_json(
-                    HTTPStatus.OK,
-                    {"themes": [t.to_dict() for t in list_all_themes()]},
-                )
+                self._send_json(HTTPStatus.OK, {"themes": [t.to_dict() for t in list_all_themes()]})
             elif path.startswith("/api/theme-preview/") and path.endswith(".jpg"):
                 tid = unquote(path[len("/api/theme-preview/") : -4])
                 get_design_theme(tid)
@@ -807,7 +876,7 @@ def start_web_server(
                         from .config import default_layout
 
                         patch["layout"] = default_layout()
-                    updated = config_mgr.update(patch)
+                    config_mgr.update(patch)
                     if on_config_updated:
                         on_config_updated()
                     aggregator.poll_once()
@@ -815,7 +884,7 @@ def start_web_server(
                 elif path == "/api/themes/import":
                     body = self._read_json()
                     dt = import_design_md_theme(str(body.get("slug") or body.get("url") or ""))
-                    preview_cache.pop(dt.theme_id, None)
+                    theme_preview_cache.pop(dt.theme_id, None)
                     self._send_json(HTTPStatus.OK, {"ok": True, "theme": dt.to_dict()})
                 elif path == "/api/pets/import":
                     body = self._read_json()
@@ -825,7 +894,7 @@ def start_web_server(
                         raw = base64.b64decode(body["data_b64"])
                         pet = pe.import_pet_bytes(str(body["filename"]), raw, str(body.get("display_name") or ""))
                     else:
-                        raise ValueError("缺少 url 或文件数据")
+                        raise ValueError("缺少文件")
                     self._send_json(HTTPStatus.OK, {"ok": True, "pet": pet})
                 elif path == "/api/autostart":
                     body = self._read_json()

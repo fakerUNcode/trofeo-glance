@@ -12,9 +12,14 @@ from typing import Any
 
 
 def get_app_data_dir() -> Path:
-    """Persist user config/caches alongside writable AppData when packaged, or repo root in dev."""
+    """Persist user config/caches alongside writable AppData (Windows) or Application Support (macOS)."""
     if getattr(sys, "frozen", False):
-        base = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "TrofeoGlance"
+        if sys.platform == "darwin":
+            base = Path.home() / "Library" / "Application Support" / "TrofeoGlance"
+        elif os.name == "nt":
+            base = Path(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")) / "TrofeoGlance"
+        else:
+            base = Path.home() / ".config" / "trofeo-glance"
         base.mkdir(parents=True, exist_ok=True)
         return base
     return Path(__file__).resolve().parent.parent

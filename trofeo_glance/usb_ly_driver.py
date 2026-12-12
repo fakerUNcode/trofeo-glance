@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import io
 import logging
 import os
+from pathlib import Path
 import struct
 import subprocess
 import sys
@@ -425,8 +426,147 @@ def discover_trofeo_devices() -> list[tuple[str, int]]:
     return found
 
 
+class PyUsbLyBackend:
+    """Cross-platform libusb/pyusb LY Bulk driver for macOS & Linux (0416:5408 / 0416:5409)."""
+
+    def __init__(self) -> None:
+        self._dev = None
+        self._ep_out: int = 0x01
+        self._ep_in: int = 0x81
+        self.pid: int = PID_LY
+        self.handshake_info: Optional[HandshakeInfo] = None
+        self.status_text: str = "正在探测 USB 屏幕..."
+        self.connected: bool = False
+
+    def _get_backend(self):
+        import usb.backend.libusb1 as libusb1  # type: ignore
+
+        candidates = []
+        if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+            candidates.append(str(Path(sys._MEIPASS) / "libusb-1.0.dylib"))  # type: ignore[attr-defined]
+            candidates.append(str(Path(sys.executable).parent / "libusb-1.0.dylib"))
+        candidates.extend(
+            [
+                "/opt/homebrew/lib/libusb-1.0.dylib",
+                "/usr/local/lib/libusb-1.0.dylib",
+                "/opt/local/lib/libusb-1.0.dylib",
+            ]
+        )
+        return libusb1.get_backend(
+            find_library=lambda name: next((c for c in candidates if os.path.exists(c)), None)
+        )
+
+    def close(self) -> None:
+        if self._dev is not None:
+            try:
+                import usb.util  # type: ignore
+
+                usb.util.dispose_resources(self._dev)
+            except Exception:
+                pass
+            self._dev = None
+        self.connected = False
+        self.handshake_info = None
+
+    def connect(self) -> bool:
+        self.close()
+        try:
+            import usb.core  # type: ignore
+            import usb.util  # type: ignore
+        except Exception as exc:
+            self.status_text = f"未安装 pyusb ({exc})"
+            return False
+
+        backend = self._get_backend()
+        dev = None
+        for pid in (PID_LY, PID_LY1):
+            dev = usb.core.find(idVendor=VID_THERMALRIGHT, idProduct=pid, backend=backend)
+            if dev is not None:
+                self.pid = pid
+                break
+        if dev is None:
+            self.status_text = "未检测到利民屏幕 (0416:5408)"
+            return False
+
+        try:
+            if sys.platform.startswith("linux") and dev.is_kernel_driver_active(0):
+                dev.detach_kernel_driver(0)
+        except Exception:
+            pass
+
+        try:
+            dev.set_configuration()
+            cfg = dev.get_active_configuration()
+            intf = cfg[(0, 0)]
+            ep_out = usb.util.find_descriptor(
+                intf,
+                custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_OUT
+                and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK,
+            )
+            ep_in = usb.util.find_descriptor(
+                intf,
+                custom_match=lambda e: usb.util.endpoint_direction(e.bEndpointAddress) == usb.util.ENDPOINT_IN
+                and usb.util.endpoint_type(e.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK,
+            )
+            self._ep_out = ep_out.bEndpointAddress if ep_out else 0x01
+            self._ep_in = ep_in.bEndpointAddress if ep_in else 0x81
+            dev.write(self._ep_out, build_handshake_packet(), timeout=5000)
+            reply = bytes(dev.read(self._ep_in, _HANDSHAKE_READ_SIZE, timeout=1000))
+            info = parse_handshake_reply(reply, pid=self.pid)
+        except Exception as exc:
+            try:
+                usb.util.dispose_resources(dev)
+            except Exception:
+                pass
+            self.status_text = f"USB 连接失败 ({exc})"
+            return False
+
+        self._dev = dev
+        self.handshake_info = info
+        self.connected = True
+        self.status_text = f"已连接 Trofeo 9.16 (0x{self.pid:04X} · PM={info.pm} · SUB={info.sub})"
+        return True
+
+    def send_jpeg(self, jpeg_bytes: bytes) -> bool:
+        if not self.connected or self._dev is None:
+            return False
+        frame = build_ly_frame_chunks(jpeg_bytes, pid=self.pid)
+        total = len(frame)
+        pos = 0
+        try:
+            while pos < total:
+                rem = total - pos
+                wsize = _USB_WRITE_SIZE if rem >= _USB_WRITE_SIZE else (min(2048, rem) if self.pid == PID_LY else rem)
+                self._dev.write(self._ep_out, frame[pos : pos + wsize], timeout=5000)
+                pos += _USB_WRITE_SIZE
+            self._dev.read(self._ep_in, _HANDSHAKE_READ_SIZE, timeout=1000)
+            return True
+        except Exception as exc:
+            self.close()
+            self.status_text = f"USB 中断 ({exc})"
+            return False
+
+    def send_image(
+        self, img: Image.Image, rotation_cfg: str = "auto", brightness_pct: int = 100
+    ) -> bool:
+        rot = 0
+        if rotation_cfg == "auto":
+            rot = self.handshake_info.auto_rotation if self.handshake_info else 180
+        else:
+            try:
+                rot = int(rotation_cfg) % 360
+            except ValueError:
+                rot = 0
+        return self.send_jpeg(encode_jpeg_for_ly(img, rotation_deg=rot, brightness_pct=brightness_pct))
+
+
 class WinUsbLyDisplay:
-    """Direct WinUSB controller for Thermalright Trofeo Vision 9.16 (0416:5408 / 0416:5409)."""
+    """Unified LY Display controller: native WinUSB on Windows, libusb/PyUSB on macOS & Linux."""
+
+    def __new__(cls):
+        if os.name == "nt":
+            return super().__new__(cls)
+        return PyUsbLyBackend()
 
     def __init__(self) -> None:
         self._dev_handle: Optional[int] = None

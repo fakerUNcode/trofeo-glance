@@ -16,10 +16,12 @@ from trofeo_glance.models import AgentQuota, AgentState, AgentStatus, DisplaySna
 from trofeo_glance.pet_engine import PetEngine
 from trofeo_glance.quota_engine import build_usage_or_budget_quota, configure_budgets, parse_rate_limits_dict, resolve_agent_quota
 from trofeo_glance.renderer import HEIGHT, WIDTH, render_frame
+from trofeo_glance.renderer.canvas import render_widget_thumbnail
 from trofeo_glance.renderer.icons import render_agent_icon
 from trofeo_glance.usb_ly_driver import (
     PID_LY,
     PID_LY1,
+    PyUsbLyBackend,
     build_handshake_packet,
     build_ly_frame_chunks,
     encode_jpeg_for_ly,
@@ -179,6 +181,33 @@ class TestGlanceV2(unittest.TestCase):
         norm = _normalize_hook_payload("Augment", {"hook_event_name": "PermissionRequest", "message": "ok", "quota_5h": 70})
         self.assertEqual(norm["provider"], "auggie")
         self.assertEqual(norm["status"], "needs_approval")
+
+    def test_distinct_theme_archetypes_and_widget_thumbnails(self) -> None:
+        now = time.time()
+        demo = build_demo_agents(now=now)[:2]
+        wx = WeatherInfo(city="杭州市", temp_c=14.0, temp_min_c=9.0, temp_max_c=17.0, condition_zh="晴", icon_key="sun", location_source="gps", updated_at=now)
+        pe = PetEngine()
+        tel = SystemTelemetry().sample_once()
+        snap = DisplaySnapshot(now_ts=now, weather=wx, agents=demo, active_index=0)
+
+        hashes = set()
+        for tid in ("cement_frost", "google_gemini", "apple", "claude", "figma", "vercel", "linear", "stripe"):
+            img = render_frame(snap, theme_name=tid, pet_engine=pe, telemetry=tel)
+            self.assertEqual(img.size, (WIDTH, HEIGHT))
+            jpg = encode_jpeg_for_ly(img)
+            self.assertLess(len(jpg), 450_000)
+            hashes.add(img.resize((64, 16)).tobytes())
+        # All 8 flagship themes must look visibly distinct
+        self.assertEqual(len(hashes), 8)
+
+        # Every widget generates a clean 320x160 thumbnail
+        for w in WIDGET_CATALOG:
+            th = render_widget_thumbnail(w.widget_type, theme_name="cement_frost", pet_engine=pe, telemetry=tel)
+            self.assertEqual(th.size, (320, 160))
+
+        # PyUsbLyBackend instantiates cleanly
+        pyusb_drv = PyUsbLyBackend()
+        self.assertFalse(pyusb_drv.connected)
 
 
 if __name__ == "__main__":
