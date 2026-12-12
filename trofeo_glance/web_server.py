@@ -26,7 +26,7 @@ from .models import DisplaySnapshot, WeatherInfo
 from .pet_engine import PetEngine
 from .renderer.canvas import render_frame, render_widget_thumbnail
 from .renderer.widget_icons import DEFAULT_WIDGET_ICONS, WIDGET_ICON_KEYS, render_widget_icon
-from .widgets import WIDGET_CATALOG
+from .widgets import WIDGET_CATALOG, get_widget_schema
 
 
 class FrameBuffer:
@@ -582,7 +582,7 @@ function renderInspector() {
     const toggles = [
       ['show_brand_icon', '品牌图标'], ['show_agent_name', '智能体名'], ['show_project_name', '项目名'],
       ['show_chat_title', '对话任务'], ['show_status_phrase', '状态短语'], ['show_status_badge', '状态胶囊'],
-      ['show_prompt', '动作摘要'], ['show_elapsed', '时长'], ['show_step', 'Step'],
+      ['show_prompt', '动作摘要'], ['show_recent_steps', '最近进度'], ['show_elapsed', '时长'], ['show_step', 'Step'],
     ];
     ins.innerHTML = `
       <div class="row" style="justify-content:space-between;margin-bottom:8px;">
@@ -618,57 +618,80 @@ function renderInspector() {
     return;
   }
 
-  if (mod.type === 'pet_companion') {
-    const pe = curCfg.pet_enabled !== false;
-    ins.innerHTML = `
-      <div class="row" style="justify-content:space-between;">
-        <b>宠物独立槽</b>
-        <div class="row">
-          <button class="chip-toggle ${pe?'on':''}" onclick="togglePetEnabled()">${pe?'✓ 显示中':'已隐藏'}</button>
-          <select onchange="patchConfig({pet_position:this.value}).then(syncFormFromCfg)" style="padding:4px 8px;">
-            <option value="dedicated" ${curCfg.pet_position==='dedicated'?'selected':''}>独立模块</option>
-            <option value="agent_br" ${curCfg.pet_position==='agent_br'?'selected':''}>智能体区</option>
-            <option value="board_br" ${curCfg.pet_position==='board_br'?'selected':''}>Board 区</option>
-            <option value="clock_br" ${curCfg.pet_position==='clock_br'?'selected':''}>时钟区</option>
-          </select>
-        </div>
-      </div>
-    `;
-    return;
-  }
+  // Schema-Driven Per-Widget Inspector (every widget renders its own real toggles, styles, fields & icon!)
+  const meta = widgetCatalog.find(w => w.widget_type === mod.type) || {};
+  const schema = meta.schema || {supports_icon: true, styles: [], toggles: [], fields: []};
+  const opts = mod.opts || {};
+  const curStyle = mod.style || ((schema.styles && schema.styles[0]) ? schema.styles[0][0] : 'standard');
+  const curIcon = mod.icon || meta.default_icon || 'sparkle';
 
-  // Parameter / Info Widget Inspector: Custom Icon + Visualization Style + Label (+ Provider for quota_5h/quota_7d)
-  const curIcon = mod.icon || 'sparkle';
-  const curStyle = mod.style || 'bar';
-  const styles = [['bar','条形'], ['ring','圆环'], ['sparkline','折线'], ['minimal','极简']];
-  const isQuotaMod = (mod.type === 'quota_5h' || mod.type === 'quota_7d');
-  const curProv = mod.provider || 'auto';
-  const provHtml = isQuotaMod ? `
-    <select onchange="updateSelectedMod({provider:this.value})" style="width:130px;padding:5px 8px;">
-      <option value="auto" ${curProv==='auto'?'selected':''}>跟随当前</option>
-      <option value="codex" ${curProv==='codex'?'selected':''}>Codex</option>
-      <option value="antigravity" ${curProv==='antigravity'?'selected':''}>Antigravity</option>
-      <option value="claude" ${curProv==='claude'?'selected':''}>Claude Code</option>
-      <option value="gemini" ${curProv==='gemini'?'selected':''}>Gemini CLI</option>
-      <option value="kiro" ${curProv==='kiro'?'selected':''}>Kiro</option>
-      <option value="cursor" ${curProv==='cursor'?'selected':''}>Cursor</option>
-    </select>
-  ` : '';
-  ins.innerHTML = `
-    <div class="row" style="justify-content:space-between;">
-      <div class="row">
-        <b>样式</b>
-        ${styles.map(([sk, sl]) => `<button class="chip-toggle ${curStyle===sk?'on':''}" onclick="updateSelectedMod({style:'${sk}'})">${sl}</button>`).join('')}
-      </div>
-      <div class="row">
-        ${provHtml}
-        <input value="${mod.label || ''}" placeholder="自定义标题" style="width:120px;padding:5px 8px;" onchange="updateSelectedMod({label:this.value.trim()})" />
-      </div>
+  const stylesHtml = (schema.styles && schema.styles.length) ? `
+    <div class="row">
+      <b>样式</b>
+      ${schema.styles.map(([sk, sl]) => `<button class="chip-toggle ${curStyle===sk?'on':''}" onclick="updateSelectedMod({style:'${sk}'})">${sl}</button>`).join('')}
     </div>
+  ` : '<b>' + (meta.name || mod.type) + '</b>';
+
+  const togglesHtml = (schema.toggles && schema.toggles.length) ? `
+    <div class="row" style="margin-top:8px;">
+      ${schema.toggles.map(([tk, tl, tdef]) => {
+        const isOn = (opts[tk] !== undefined) ? Boolean(opts[tk]) : Boolean(tdef);
+        return `<button class="chip-toggle ${isOn?'on':''}" onclick="toggleModOpt('${tk}', ${Boolean(tdef)})">${tl}</button>`;
+      }).join('')}
+    </div>
+  ` : '';
+
+  const fieldsHtml = (schema.fields && schema.fields.length) ? schema.fields.map(([fk, fl, ftype, fdef, fextra]) => {
+    const curVal = (opts[fk] !== undefined) ? opts[fk] : (mod[fk] !== undefined ? mod[fk] : fdef);
+    if (ftype === 'select') {
+      return `<div class="row" style="gap:4px;"><span style="font-size:12px;color:var(--muted);">${fl}</span><select onchange="updateModOpt('${fk}', this.value)" style="padding:4px 8px;width:auto;">${(fextra||[]).map(([ov, ol]) => `<option value="${ov}" ${String(curVal)===String(ov)?'selected':''}>${ol}</option>`).join('')}</select></div>`;
+    }
+    const minAttr = (fextra && fextra.min !== undefined) ? `min="${fextra.min}" max="${fextra.max}"` : '';
+    return `<div class="row" style="gap:4px;"><span style="font-size:12px;color:var(--muted);">${fl}</span><input type="${ftype}" ${minAttr} value="${curVal ?? ''}" placeholder="${fdef ?? ''}" style="width:92px;padding:4px 7px;" onchange="updateModOpt('${fk}', this.value)" /></div>`;
+  }).join('') : '';
+
+  const petBarHtml = (mod.type === 'pet_companion') ? `
+    <div class="row" style="gap:6px;">
+      <button class="chip-toggle ${curCfg.pet_enabled!==false?'on':''}" onclick="togglePetEnabled()">${curCfg.pet_enabled!==false?'✓ 显示宠物':'已隐藏'}</button>
+    </div>
+  ` : '';
+
+  const titleInputHtml = schema.supports_icon ? `<input value="${mod.label || ''}" placeholder="自定义标题" style="width:110px;padding:4px 8px;" onchange="updateSelectedMod({label:this.value.trim()})" />` : '';
+
+  const iconPickerHtml = schema.supports_icon ? `
     <div class="icon-picker">
       ${widgetIcons.map(k => `<button class="ic-btn ${curIcon===k?'active':''}" title="${k}" onclick="updateSelectedMod({icon:'${k}'})">${k==='none'?'<span style="font-size:11px;">无</span>':`<img src="/api/widget-icon/${encodeURIComponent(k)}.png" />`}</button>`).join('')}
     </div>
+  ` : '';
+
+  ins.innerHTML = `
+    <div class="row" style="justify-content:space-between;">
+      ${stylesHtml}
+      <div class="row">${petBarHtml}${fieldsHtml}${titleInputHtml}</div>
+    </div>
+    ${togglesHtml}
+    ${iconPickerHtml}
   `;
+}
+
+async function toggleModOpt(key, defVal) {
+  const col = curLayout[selLoc.colIdx];
+  const mod = col && col.modules ? col.modules[selLoc.modIdx] : null;
+  if (!mod) return;
+  if (!mod.opts) mod.opts = {};
+  const cur = (mod.opts[key] !== undefined) ? Boolean(mod.opts[key]) : Boolean(defVal);
+  mod.opts[key] = !cur;
+  renderInspector();
+  await saveLayout();
+}
+async function updateModOpt(key, val) {
+  const col = curLayout[selLoc.colIdx];
+  const mod = col && col.modules ? col.modules[selLoc.modIdx] : null;
+  if (!mod) return;
+  if (!mod.opts) mod.opts = {};
+  mod.opts[key] = val;
+  await saveLayout();
+}
 }
 
 async function patchAgentDisplay(patch) {
@@ -1054,6 +1077,7 @@ def start_web_server(
                 for w in WIDGET_CATALOG:
                     d = dict(w.__dict__)
                     d["default_icon"] = DEFAULT_WIDGET_ICONS.get(w.widget_type, "sparkle")
+                    d["schema"] = get_widget_schema(w.widget_type)
                     out.append(d)
                 self._send_json(HTTPStatus.OK, {"widgets": out})
             elif path == "/api/widget-icons":

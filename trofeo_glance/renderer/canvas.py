@@ -710,15 +710,15 @@ def _render_module(
     theme: DesignTheme = ctx["theme"]
 
     if mtype == "clock_date":
-        _draw_clock_date(canvas, x, y, w, h, snap, theme, ctx)
+        _draw_clock_date(canvas, x, y, w, h, mod, snap, theme, ctx)
     elif mtype == "weather_gps":
-        _draw_weather_gps(canvas, x, y, w, h, snap, theme, ctx)
+        _draw_weather_gps(canvas, x, y, w, h, mod, snap, theme, ctx)
     elif mtype == "agent_stage":
         _draw_agent_stage(canvas, x, y, w, h, snap, theme, ctx)
     elif mtype == "agent_board":
         _draw_agent_board(canvas, x, y, w, h, snap, theme, ctx)
     elif mtype == "pet_companion":
-        _draw_pet_companion(canvas, x, y, w, h, snap, theme, ctx)
+        _draw_pet_companion(canvas, x, y, w, h, mod, snap, theme, ctx)
     else:
         _draw_info_widget(canvas, x, y, w, h, mtype, mod, snap, theme, ctx)
 
@@ -729,38 +729,58 @@ def _draw_clock_date(
     y: int,
     w: int,
     h: int,
+    mod: dict[str, Any],
     snap: DisplaySnapshot,
     theme: DesignTheme,
     ctx: dict[str, Any],
 ) -> None:
     _composite_frosted_panel(canvas, ctx["blurred"], x, y, w, h, theme, ctx["frost_opacity"])
     draw = ImageDraw.Draw(canvas)
+    opts: dict[str, Any] = mod.get("opts") or {}
+    style = str(mod.get("style") or "standard")
 
     dt = datetime.fromtimestamp(snap.now_ts)
-    hm = dt.strftime("%H:%M")
+    use_12h = bool(opts.get("format_12h", False))
+    hm = dt.strftime("%I:%M") if use_12h else dt.strftime("%H:%M")
     sec = dt.strftime(":%S")
-    date_str = f"{dt.month}月{dt.day}日 · {_WEEKDAYS_ZH[dt.weekday()]}"
+    show_sec = bool(opts.get("show_seconds", True)) and w >= 175 and style != "minimal"
+    show_date = bool(opts.get("show_date", True)) and style != "minimal"
+    show_wd = bool(opts.get("show_weekday", True))
+    show_usb = bool(opts.get("show_usb_dot", True)) and style == "standard"
+
+    parts = []
+    if show_date:
+        parts.append(f"{dt.month}月{dt.day}日")
+    if show_wd:
+        parts.append(_WEEKDAYS_ZH[dt.weekday()])
+    if use_12h:
+        parts.append("AM" if dt.hour < 12 else "PM")
+    date_str = " · ".join(parts)
 
     pad = max(14, min(28, int(min(w, h) * 0.09)))
     ix = x + pad
-    show_sec = w >= 210
     avail_time_w = w - pad * 2 - (56 if show_sec else 0)
-    f_time = _fit_font(draw, hm, theme, min(88, int(h * 0.42)), 28, avail_time_w, h * 0.48, prefer_num=True)
+    f_time = _fit_font(draw, hm, theme, min(92, int(h * 0.44)), 28, avail_time_w, h * 0.50, prefer_num=True)
     t_box = draw.textbbox((0, 0), hm, font=f_time)
     hm_w = t_box[2] - t_box[0]
     hm_vis_h = t_box[3] - t_box[1]
 
-    top_y = y + max(12, int((h - hm_vis_h - 46) * 0.34)) - t_box[1]
-    draw.text((ix, top_y), hm, font=f_time, fill=hex_to_rgba(theme.ink_primary))
-    real_bottom = draw.textbbox((ix, top_y), hm, font=f_time)[3]
+    extra_h = 42 if date_str else 0
+    top_y = y + max(12, int((h - hm_vis_h - extra_h) * (0.48 if style == "centered" else 0.34))) - t_box[1]
+    time_x = int(x + (w - hm_w - (46 if show_sec else 0)) / 2) if style in ("centered", "minimal") else ix
+    draw.text((time_x, top_y), hm, font=f_time, fill=hex_to_rgba(theme.ink_primary))
+    real_bottom = draw.textbbox((time_x, top_y), hm, font=f_time)[3]
     if show_sec:
         f_sec = _load_font("mono", max(15, int(hm_vis_h * 0.36)))
-        draw.text((ix + hm_w + 6, real_bottom - int(hm_vis_h * 0.42)), sec, font=f_sec, fill=hex_to_rgba(theme.accent_primary))
+        draw.text((time_x + hm_w + 6, real_bottom - int(hm_vis_h * 0.42)), sec, font=f_sec, fill=hex_to_rgba(theme.accent_primary))
 
-    f_date = _fit_font(draw, date_str, theme, 23 if h >= 240 else 19, 13, w - pad * 2, 32, prefer_num=False)
-    draw.text((ix, real_bottom + 14), date_str, font=f_date, fill=hex_to_rgba(theme.ink_secondary))
+    if date_str:
+        f_date = _fit_font(draw, date_str, theme, 23 if h >= 240 else 19, 13, w - pad * 2, 32, prefer_num=False)
+        dw = _text_width(draw, date_str, f_date)
+        dx = int(x + (w - dw) / 2) if style == "centered" else ix
+        draw.text((dx, real_bottom + 14), date_str, font=f_date, fill=hex_to_rgba(theme.ink_secondary))
 
-    if h >= 250 and w >= 200:
+    if show_usb and h >= 250 and w >= 200:
         f_tiny = _load_font("cjk_reg", 15)
         dot_col = theme.quota_high if snap.usb_connected else theme.ink_muted
         draw.ellipse([ix, y + h - 30, ix + 8, y + h - 22], fill=hex_to_rgba(dot_col))
@@ -776,38 +796,57 @@ def _draw_weather_gps(
     y: int,
     w: int,
     h: int,
+    mod: dict[str, Any],
     snap: DisplaySnapshot,
     theme: DesignTheme,
     ctx: dict[str, Any],
 ) -> None:
     _composite_frosted_panel(canvas, ctx["blurred"], x, y, w, h, theme, ctx["frost_opacity"])
     draw = ImageDraw.Draw(canvas)
+    opts: dict[str, Any] = mod.get("opts") or {}
+    style = str(mod.get("style") or "standard")
 
     wx = snap.weather
     pad = max(14, min(24, int(min(w, h) * 0.08)))
     ix = x + pad
-    micro = w < 240
-    icon_sz = 42 if micro else (62 if h < 240 else 78)
+    micro = w < 240 or style == "compact"
+    show_wicon = bool(opts.get("show_weather_icon", True)) and style != "minimal"
+    show_cond = bool(opts.get("show_condition", True)) and style != "minimal"
+    show_city = bool(opts.get("show_city", True)) and style != "minimal"
+    show_pin = bool(opts.get("show_gps_pin", True)) and show_city
+    show_mm = bool(opts.get("show_minmax", True)) and (not micro) and style != "minimal"
+
+    icon_sz = (42 if micro else (62 if h < 240 else 78)) if show_wicon else 0
     top_y = y + (18 if h < 240 else 44)
-    w_icon = render_weather_icon(wx.icon_key, icon_sz, is_dark=theme.is_dark)
-    canvas.alpha_composite(w_icon, (ix, top_y))
+    if show_wicon:
+        w_icon = render_weather_icon(wx.icon_key, icon_sz, is_dark=theme.is_dark)
+        canvas.alpha_composite(w_icon, (ix, top_y))
 
     temp_str = f"{round(wx.temp_c)}°" if wx.temp_c is not None else "--°"
-    tx = ix + icon_sz + 10
-    f_temp = _fit_font(draw, temp_str, theme, 58 if not micro else 40, 26, max(45, (x + w - pad) - tx - 40), icon_sz, prefer_num=True)
+    tx = ix + (icon_sz + 10 if show_wicon else 0)
+    avail_t_w = max(55, (x + w - pad) - tx - (46 if show_cond else 0))
+    f_temp = _fit_font(draw, temp_str, theme, 66 if not show_wicon else (58 if not micro else 40), 26, avail_t_w, max(44, int(h * 0.45)), prefer_num=True)
     draw.text((tx, top_y + 2), temp_str, font=f_temp, fill=hex_to_rgba(theme.ink_primary))
     tw = _text_width(draw, temp_str, f_temp)
-    if (x + w - pad) - (tx + tw + 8) >= 34:
-        f_cond = _fit_font(draw, wx.condition_zh or "阴", theme, 23 if not micro else 17, 13, (x + w - pad) - (tx + tw + 8), 32, prefer_num=False)
-        draw.text((tx + tw + 8, top_y + max(6, icon_sz // 3)), wx.condition_zh or "阴", font=f_cond, fill=hex_to_rgba(theme.ink_secondary))
+    if show_cond and (x + w - pad) - (tx + tw + 8) >= 30:
+        cond_txt = wx.condition_zh or "阴"
+        f_cond = _fit_font(draw, cond_txt, theme, 23 if not micro else 17, 13, (x + w - pad) - (tx + tw + 8), 32, prefer_num=False)
+        draw.text((tx + tw + 8, top_y + max(6, (icon_sz or 56) // 3)), cond_txt, font=f_cond, fill=hex_to_rgba(theme.ink_secondary))
 
-    pin_y = y + h - pad - 24
-    pin = render_gps_pin_icon(18, theme.accent_primary if wx.location_source == "gps" else theme.ink_muted)
-    canvas.alpha_composite(pin, (ix + 2, pin_y + 2))
-    range_part = f" {round(wx.temp_min_c)}°/{round(wx.temp_max_c)}°" if (not micro and wx.temp_min_c is not None and wx.temp_max_c is not None) else ""
-    f_meta = _load_font("cjk_reg", 16 if micro else 19)
-    city_line = _truncate_text(draw, f"{wx.city}{range_part}", f_meta, w - pad * 2 - 26)
-    draw.text((ix + 24, pin_y), city_line, font=f_meta, fill=hex_to_rgba(theme.ink_secondary))
+    if show_city or show_mm:
+        pin_y = y + h - pad - 24
+        cx_text = ix
+        if show_pin:
+            pin = render_gps_pin_icon(18, theme.accent_primary if wx.location_source == "gps" else theme.ink_muted)
+            canvas.alpha_composite(pin, (ix + 2, pin_y + 2))
+            cx_text = ix + 24
+        city_p = wx.city if show_city else ""
+        mm_p = f"{round(wx.temp_min_c)}°/{round(wx.temp_max_c)}°" if (show_mm and wx.temp_min_c is not None and wx.temp_max_c is not None) else ""
+        full_line = "  ".join(p for p in (city_p, mm_p) if p)
+        if full_line:
+            f_meta = _load_font("cjk_reg", 16 if micro else 19)
+            city_line = _truncate_text(draw, full_line, f_meta, (x + w - pad) - cx_text)
+            draw.text((cx_text, pin_y), city_line, font=f_meta, fill=hex_to_rgba(theme.ink_secondary))
 
 
 def _draw_agent_stage(
@@ -1051,7 +1090,7 @@ def _draw_structured_digest(
 
     # 3. Recent Steps Timeline (fills remaining freed vertical space automatically!)
     steps = [s for s in (agent.recent_steps or []) if s]
-    if show_prompt and steps and (bottom_limit - cy) >= 34:
+    if show_prompt and ag_cfg.get("show_recent_steps", True) and steps and (bottom_limit - cy) >= 34:
         cy += 4
         lx_div, lw_div = _line_bounds_avoiding_pet(ix, max_w, cy, 8, pet_rect, card_cx)
         draw.line([(lx_div, cy), (lx_div + lw_div, cy)], fill=hex_to_rgba(theme.divider), width=1)
@@ -1380,12 +1419,14 @@ def _draw_pet_companion(
     y: int,
     w: int,
     h: int,
+    mod: dict[str, Any],
     snap: DisplaySnapshot,
     theme: DesignTheme,
     ctx: dict[str, Any],
 ) -> None:
     _composite_frosted_panel(canvas, ctx["blurred"], x, y, w, h, theme, ctx["frost_opacity"])
     draw = ImageDraw.Draw(canvas)
+    opts: dict[str, Any] = mod.get("opts") or {}
     if not ctx.get("pet_enabled", True):
         f_off = _load_font("cjk_reg", 18)
         draw.text((x + 20, y + h // 2 - 10), "—", font=f_off, fill=hex_to_rgba(theme.ink_muted))
@@ -1395,13 +1436,14 @@ def _draw_pet_companion(
     pe: Optional[PetEngine] = ctx["pet_engine"]
     if pe is not None:
         pet = pe.load_pet(ctx["pet_id"])
-        target_h = max(48, int(min(w, h) * 0.66 * ctx["pet_scale"]))
+        show_name = bool(opts.get("show_name", True)) and bool(pet) and h >= 170
+        target_h = max(48, int(min(w, h) * (0.64 if show_name else 0.78) * ctx["pet_scale"]))
         im = pe.get_frame(ctx["pet_id"], st, snap.now_ts, target_h)
         if im is not None:
             px = x + (w - im.width) // 2
-            py = y + (h - im.height) // 2 - 8
-            canvas.alpha_composite(im, (px, max(y + 8, py)))
-        if pet and h >= 170:
+            py = y + (h - im.height) // 2 - (10 if show_name else 0)
+            canvas.alpha_composite(im, (px, max(y + 6, py)))
+        if show_name and pet:
             f_nm = _load_font("cjk_bold", 16)
             nm = _truncate_text(draw, pet.display_name, f_nm, w - 24)
             nw = _text_width(draw, nm, f_nm)
@@ -1432,24 +1474,34 @@ def _draw_info_widget(
     bw = rx - ix
     micro = w < 250 or h < 220
 
+    opts: dict[str, Any] = mod.get("opts") or {}
     icon_key = str(mod.get("icon") or DEFAULT_WIDGET_ICONS.get(mtype, "sparkle"))
     style = str(mod.get("style") or "bar")
     custom_lbl = str(mod.get("label") or "").strip()
+    show_icon = bool(opts.get("show_icon", True)) and icon_key != "none"
+    show_title = bool(opts.get("show_title", True))
+    show_sub = bool(opts.get("show_sub", True))
 
     def draw_hdr(default_title: str, tag: str = "", accent: Optional[str] = None) -> int:
-        title = custom_lbl or default_title
-        ic_sz = (18 if micro else 22) if icon_key != "none" else 0
+        title = (custom_lbl or default_title) if show_title else ""
+        ic_sz = (18 if micro else 22) if show_icon else 0
         if ic_sz > 0:
             ic_img = render_widget_icon(icon_key, ic_sz, accent or theme.accent_primary)
             canvas.alpha_composite(ic_img, (ix, y + pad))
         tx = ix + (ic_sz + 7 if ic_sz > 0 else 0)
-        f_title = _fit_font(draw, title, theme, 16 if micro else 18, 12, max(40, rx - tx - (45 if tag and not micro else 0)), 24, prefer_num=False)
-        draw.text((tx, y + pad - 1), title, font=f_title, fill=hex_to_rgba(theme.ink_secondary))
+        if title:
+            f_title = _fit_font(draw, title, theme, 16 if micro else 18, 12, max(40, rx - tx - (45 if tag and not micro else 0)), 24, prefer_num=False)
+            draw.text((tx, y + pad - 1), title, font=f_title, fill=hex_to_rgba(theme.ink_secondary))
+            t_used = _text_width(draw, title, f_title)
+        else:
+            t_used = 0.0
         if tag and not micro:
             f_tag = _load_font("cjk_reg", 15)
             tw = _text_width(draw, tag, f_tag)
-            if tx + _text_width(draw, title, f_title) + tw + 10 < rx:
+            if tx + t_used + tw + 10 <= rx:
                 draw.text((rx - tw, y + pad + 1), tag, font=f_tag, fill=hex_to_rgba(theme.ink_muted))
+        if not show_icon and not title and not tag:
+            return y + pad
         return y + pad + (28 if micro else 34)
 
     def render_metric_widget(
@@ -1506,6 +1558,9 @@ def _draw_info_widget(
         f_val = _fit_font(draw, val_text, theme, 42 if micro else 52, 22, bw, max(30, int(rem_h * 0.56)), prefer_num=True)
         draw.text((ix, top_cy + 2), val_text, font=f_val, fill=hex_to_rgba(col_hex))
         if pct is not None:
+            if sub_text and rem_h >= 115:
+                f_s = _load_font("cjk_reg", 14)
+                draw.text((ix, y + h - pad - 36), _truncate_text(draw, sub_text, f_s, bw), font=f_s, fill=hex_to_rgba(theme.ink_muted))
             _draw_progress_bar(draw, ix, y + h - pad - 14, bw, 10, pct, hex_to_rgba(theme.track_bg), hex_to_rgba(col_hex), bar_style=theme.bar_style)
         elif sub_text:
             f_s = _load_font("cjk_reg", 15)
@@ -1513,36 +1568,52 @@ def _draw_info_widget(
 
     if mtype == "cpu_monitor":
         pct = float(tel.get("cpu_pct") or 0.0)
-        render_metric_widget("CPU", f"{pct:.0f}%", pct, theme.accent_primary, f"{tel.get('cpu_freq_ghz', 0)}G", history=tel.get("cpu_history"))
+        render_metric_widget("CPU", f"{pct:.0f}%", pct, theme.accent_primary, f"{tel.get('cpu_freq_ghz', 0)}G" if show_sub else "", history=tel.get("cpu_history"))
     elif mtype == "memory_monitor":
         pct = float(tel.get("mem_pct") or 0.0)
         col = theme.quota_high if pct < 75 else theme.quota_mid
-        render_metric_widget("内存", f"{pct:.0f}%", pct, col, f"{tel.get('mem_used_gb', 0)}/{tel.get('mem_total_gb', 0)}G", sub_text=f"{tel.get('mem_used_gb', 0)}G")
+        sub = f"{tel.get('mem_used_gb', 0)}/{tel.get('mem_total_gb', 0)}G" if show_sub else ""
+        render_metric_widget("内存", f"{pct:.0f}%", pct, col, sub, sub_text=f"{tel.get('mem_used_gb', 0)}G" if show_sub else "")
     elif mtype == "gpu_monitor":
         util = tel.get("gpu_util")
         val_t = f"{util:.0f}%" if util is not None else "iGPU"
-        sub_t = f"{tel['gpu_temp']:.0f}°C" if tel.get("gpu_temp") is not None else ""
-        render_metric_widget("GPU", val_t, float(util) if util is not None else None, theme.accent_primary, str(tel.get("gpu_name") or ""), sub_text=sub_t)
+        sub_t = f"{tel['gpu_temp']:.0f}°C" if (show_sub and tel.get("gpu_temp") is not None) else ""
+        render_metric_widget("GPU", val_t, float(util) if util is not None else None, theme.accent_primary, str(tel.get("gpu_name") or "") if show_sub else "", sub_text=sub_t)
     elif mtype == "disk_usage":
         pct = float(tel.get("disk_pct") or 0.0)
-        render_metric_widget("磁盘", f"{pct:.0f}%", pct, theme.ink_primary, f"剩{tel.get('disk_free_gb', 0)}G", sub_text=f"剩{tel.get('disk_free_gb', 0)}G")
+        sub = f"剩{tel.get('disk_free_gb', 0)}G" if show_sub else ""
+        render_metric_widget("磁盘", f"{pct:.0f}%", pct, theme.ink_primary, sub, sub_text=sub)
     elif mtype == "battery_power":
         bp = tel.get("battery_pct")
         plugged = tel.get("battery_plugged", True)
-        render_metric_widget("电源", f"{bp:.0f}%" if bp is not None else "AC", float(bp) if bp is not None else None, theme.quota_high if plugged else theme.quota_mid, "AC" if plugged else "BAT")
+        render_metric_widget("电源", f"{bp:.0f}%" if bp is not None else "AC", float(bp) if bp is not None else None, theme.quota_high if plugged else theme.quota_mid, ("AC" if plugged else "BAT") if show_sub else "")
     elif mtype == "network_speed":
         top_cy = draw_hdr("网速", accent=theme.quota_high)
         up = float(tel.get("net_up_kbps") or 0.0)
         dn = float(tel.get("net_down_kbps") or 0.0)
         dn_s = f"↓ {dn/1024:.1f}M" if dn >= 1024 else f"↓ {dn:.0f}K"
         up_s = f"↑ {up/1024:.1f}M" if up >= 1024 else f"↑ {up:.0f}K"
-        f_dn = _fit_font(draw, dn_s, theme, 32 if micro else 38, 16, bw, 46, prefer_num=True)
-        f_up = _fit_font(draw, up_s, theme, 24 if micro else 28, 14, bw, 36, prefer_num=True)
-        draw.text((ix, top_cy + 4), dn_s, font=f_dn, fill=hex_to_rgba(theme.quota_high))
-        draw.text((ix, top_cy + int(_text_height(draw, dn_s, f_dn)) + 14), up_s, font=f_up, fill=hex_to_rgba(theme.accent_primary))
+        show_dn = bool(opts.get("show_download", True))
+        show_up = bool(opts.get("show_upload", True))
+        if style == "sparkline":
+            f_dn = _fit_font(draw, dn_s, theme, 32 if micro else 38, 16, bw, 44, prefer_num=True)
+            draw.text((ix, top_cy), dn_s if show_dn else up_s, font=f_dn, fill=hex_to_rgba(theme.quota_high))
+            sp_y = top_cy + int(_text_height(draw, dn_s, f_dn)) + 10
+            sp_h = max(24, (y + h - pad) - sp_y)
+            _draw_sparkline(draw, ix, sp_y, bw, sp_h, [12, 24, 18, 42, 30, 50, max(10.0, min(100.0, dn / 20.0))], hex_to_rgba(theme.quota_high, 240), hex_to_rgba(theme.quota_high, 45))
+        else:
+            cur_y = top_cy + 4
+            if show_dn:
+                f_dn = _fit_font(draw, dn_s, theme, 32 if micro else 38, 16, bw, 46, prefer_num=True)
+                draw.text((ix, cur_y), dn_s, font=f_dn, fill=hex_to_rgba(theme.quota_high))
+                cur_y += int(_text_height(draw, dn_s, f_dn)) + 14
+            if show_up and style != "minimal":
+                f_up = _fit_font(draw, up_s, theme, 24 if micro else 28, 14, bw, 36, prefer_num=True)
+                draw.text((ix, cur_y), up_s, font=f_up, fill=hex_to_rgba(theme.accent_primary))
     elif mtype == "system_uptime":
         up_h = int((tel.get("uptime_s") or 0) // 3600)
-        render_metric_widget("运行", f"{up_h}h", None, theme.ink_primary, f"{tel.get('proc_count', 0)} proc")
+        tag = f"{tel.get('proc_count', 0)} proc" if opts.get("show_procs", True) else ""
+        render_metric_widget("运行", f"{up_h}h", None, theme.ink_primary, tag)
     elif mtype == "process_top":
         top_cy = draw_hdr("Top 进程")
         txt = str(tel.get("top_proc") or "—")
@@ -1551,10 +1622,12 @@ def _draw_info_widget(
     elif mtype == "git_workspace":
         br = tel.get("git_branch") or "main"
         dirty = int(tel.get("git_dirty") or 0)
-        render_metric_widget("Git", br, None, theme.accent_primary, sub_text=f"{dirty} dirty" if dirty else "clean")
+        sub = (f"{dirty} dirty" if dirty else "clean") if opts.get("show_dirty", True) else ""
+        render_metric_widget("Git", br, None, theme.accent_primary, sub_text=sub)
     elif mtype in ("quota_5h", "quota_7d"):
+        # Pure remaining percentage widget ONLY (zero steps mixed in; bar/ring/sparkline/minimal all work!)
         is_5h = mtype == "quota_5h"
-        prov_filter = str(mod.get("provider") or "auto").lower()
+        prov_filter = str(opts.get("provider") or mod.get("provider") or "auto").lower()
         target_ag = snap.current_agent
         if prov_filter != "auto":
             matched = next((a for a in snap.agents if a.provider == prov_filter), None)
@@ -1570,49 +1643,66 @@ def _draw_info_widget(
                 target_ag = AgentState(agent_id=sp.provider, provider=sp.provider, display_name=sp.display_name, quota=q_direct)
 
         default_t = "5小时额度" if is_5h else "本周额度"
-        if target_ag is None:
-            render_metric_widget(default_t, "—", None, theme.ink_muted)
+        show_ag_tag = bool(opts.get("show_agent_tag", True))
+        show_rst = bool(opts.get("show_reset_time", True))
+        manual_raw = str(opts.get("manual_pct") if opts.get("manual_pct") is not None else mod.get("manual_pct") or "").strip()
+        manual_pct: Optional[float] = None
+        if manual_raw != "":
+            try:
+                manual_pct = max(0.0, min(100.0, float(manual_raw)))
+            except ValueError:
+                manual_pct = None
+
+        tag_nm = (target_ag.display_name if target_ag else "") if show_ag_tag else ""
+        if manual_pct is not None:
+            col = _quota_color(manual_pct, theme)
+            render_metric_widget(default_t, f"{round(manual_pct)}%", manual_pct, col, tag_nm, sub_text="手动校准" if show_rst else "")
             return
+
+        if target_ag is None:
+            render_metric_widget(default_t, "100%", 100.0, theme.quota_high, tag_nm)
+            return
+
         q = target_ag.quota
-        tag_nm = target_ag.display_name
-        if q.has_limit:
-            win = q.five_hour if is_5h else q.weekly
-            if win is None:
-                render_metric_widget(default_t, "—", None, theme.ink_muted, tag_nm)
-                return
-            rem = win.resolved_remaining()
-            col = _quota_color(rem, theme)
-            pct_s = f"{round(rem)}%" if rem is not None else "--%"
-            rst_s = win.resolved_reset_text(snap.now_ts)
-            render_metric_widget(default_t, pct_s, rem, col, tag_nm, sub_text=rst_s)
-        else:
-            tok_val = q.tokens_5h if is_5h else q.tokens_7d
-            steps_val = q.steps_5h if is_5h else q.steps_7d
-            val_s = format_tokens(tok_val) if tok_val else "0"
-            render_metric_widget("5h 用量" if is_5h else "本周用量", val_s, None, theme.accent_primary, tag_nm, sub_text=f"{steps_val} 步")
+        win = q.five_hour if is_5h else q.weekly
+        rem = win.resolved_remaining() if win is not None else 100.0
+        if rem is None:
+            rem = 100.0
+        col = _quota_color(rem, theme)
+        pct_s = f"{round(rem)}%"
+        rst_s = (win.resolved_reset_text(snap.now_ts) if win is not None else "满额") if show_rst else ""
+        render_metric_widget(default_t, pct_s, rem, col, tag_nm, sub_text=rst_s)
     elif mtype == "quota_summary":
         top_cy = draw_hdr("额度总览")
         f_sub = _load_font("cjk_reg", 15 if micro else 17)
-        lines = [f"{a.display_name}: {format_tokens(a.quota.tokens_5h)}" for a in snap.agents[:3]] or ["—"]
+        lines = []
+        for a in snap.agents[:3]:
+            rem_5 = a.quota.five_hour.resolved_remaining() if a.quota.five_hour else None
+            lines.append(f"{a.display_name}: {round(rem_5)}%" if rem_5 is not None else f"{a.display_name}: —")
+        if not lines:
+            lines = ["—"]
         for i_l, ln in enumerate(lines):
             if top_cy + i_l * 26 + 22 <= y + h - pad:
                 draw.text((ix, top_cy + i_l * 26), _truncate_text(draw, ln, f_sub, bw), font=f_sub, fill=hex_to_rgba(theme.ink_primary))
     elif mtype == "pomodoro_timer":
-        mins = max(1, int(prefs.get("pomodoro_min") or 25))
+        mins = max(1, int(opts.get("minutes") or prefs.get("pomodoro_min") or 25))
         rem = (mins * 60) - (int(snap.now_ts) % (mins * 60))
         pct = (rem / (mins * 60.0)) * 100.0
-        render_metric_widget("番茄钟", f"{rem // 60:02d}:{rem % 60:02d}", pct if style == "ring" else None, theme.accent_primary)
+        render_metric_widget("番茄钟", f"{rem // 60:02d}:{rem % 60:02d}", pct, theme.accent_primary)
     elif mtype == "countdown_target":
-        title = str(prefs.get("countdown_title") or "目标")
-        target_s = str(prefs.get("countdown_date") or "2026-12-31")
+        title = str(opts.get("target_name") or prefs.get("countdown_title") or "目标") if opts.get("show_target_name", True) else ""
+        target_s = str(opts.get("target_date") or prefs.get("countdown_date") or "2026-12-31")
         try:
             days = max(0, (datetime.strptime(target_s, "%Y-%m-%d").date() - datetime.now().date()).days)
         except Exception:
             days = 0
         render_metric_widget("倒计时", f"{days}d", None, theme.accent_primary, title)
     elif mtype == "world_clock":
-        city = str(prefs.get("world_city") or "Tokyo")
-        off = int(prefs.get("world_tz_offset") or 9)
+        city = str(opts.get("city") or prefs.get("world_city") or "Tokyo") if opts.get("show_city", True) else ""
+        try:
+            off = int(opts.get("tz_offset") if opts.get("tz_offset") not in (None, "") else (prefs.get("world_tz_offset") or 9))
+        except Exception:
+            off = 9
         wt = datetime.fromtimestamp(snap.now_ts, tz=timezone.utc) + timedelta(hours=off)
         render_metric_widget("世界钟", wt.strftime("%H:%M"), None, theme.ink_primary, city)
     elif mtype == "todo_focus":
@@ -1636,7 +1726,14 @@ def _draw_info_widget(
     else:
         lbl_map = {"media_now_playing": "媒体", "daily_quote": "短句", "custom_text": "便签", "webhook_feed": "Webhook", "stock_crypto": "行情"}
         top_cy = draw_hdr(lbl_map.get(mtype, mtype))
-        txt_map = {"media_now_playing": "Audio Ready", "daily_quote": "Less, but better.", "custom_text": str(prefs.get("custom_note") or "Trofeo 9.16"), "webhook_feed": (snap.current_agent.important_prompt if snap.current_agent else "—"), "stock_crypto": str(prefs.get("stock_symbol") or "NVDA / BTC")}
+        custom_v = str(opts.get("text") or "").strip()
+        txt_map = {
+            "media_now_playing": "Audio Ready",
+            "daily_quote": custom_v or "Less, but better.",
+            "custom_text": custom_v or str(prefs.get("custom_note") or "Trofeo 9.16"),
+            "webhook_feed": (snap.current_agent.important_prompt if snap.current_agent else "—"),
+            "stock_crypto": custom_v or str(prefs.get("stock_symbol") or "NVDA / BTC"),
+        }
         f_sub = _load_font("cjk_reg", 16 if micro else 18)
         for i_l, ln in enumerate(_wrap_lines(draw, txt_map.get(mtype, ""), f_sub, bw)[:3]):
             if top_cy + i_l * 26 + 20 <= y + h - pad:

@@ -16,6 +16,34 @@ from .models import AgentQuota, QuotaWindow
 FIVE_HOURS_S = 5 * 3600
 SEVEN_DAYS_S = 7 * 86400
 
+# Calibrated rolling 5h/7d token budgets (uncached input + output) so every subscription
+# coding agent cleanly provides a valid 0..100% remaining percentage even when disk logs omit %.
+DEFAULT_ROLLING_BUDGETS: dict[str, tuple[int, int]] = {
+    "antigravity": (8_000_000, 80_000_000),
+    "codex": (6_000_000, 50_000_000),
+    "claude": (5_000_000, 45_000_000),
+    "gemini": (8_000_000, 80_000_000),
+    "cursor": (5_000_000, 40_000_000),
+    "kiro": (5_000_000, 40_000_000),
+    "copilot": (4_000_000, 32_000_000),
+    "windsurf": (5_000_000, 40_000_000),
+    "qwen": (6_000_000, 50_000_000),
+    "grok": (5_000_000, 40_000_000),
+    "qoder": (5_000_000, 40_000_000),
+    "droid": (5_000_000, 40_000_000),
+    "kimi": (6_000_000, 50_000_000),
+    "codebuddy": (5_000_000, 40_000_000),
+    "auggie": (5_000_000, 40_000_000),
+    "junie": (4_000_000, 32_000_000),
+    "mistral": (5_000_000, 40_000_000),
+    "hermes": (5_000_000, 40_000_000),
+    "amp": (5_000_000, 40_000_000),
+    "trae": (6_000_000, 50_000_000),
+    "minimax": (6_000_000, 50_000_000),
+    "qoderwork": (5_000_000, 40_000_000),
+    "comate": (5_000_000, 40_000_000),
+}
+
 _CUSTOM_BUDGETS: dict[str, tuple[int, int]] = {}
 
 
@@ -34,7 +62,10 @@ def configure_budgets(custom_budgets: dict[str, dict[str, int]] | None) -> None:
 
 
 def get_custom_budget(provider: str) -> Optional[tuple[int, int]]:
-    return _CUSTOM_BUDGETS.get(provider.lower())
+    k = provider.lower()
+    if k in _CUSTOM_BUDGETS:
+        return _CUSTOM_BUDGETS[k]
+    return DEFAULT_ROLLING_BUDGETS.get(k)
 
 
 def format_tokens(n: int) -> str:
@@ -150,15 +181,16 @@ def build_usage_or_budget_quota(
             remaining_pct=round(max(0.0, 100.0 - u5), 1),
             used_pct=round(u5, 1),
             resets_at_ts=(earliest_5h + FIVE_HOURS_S) if earliest_5h is not None else None,
-            reset_text="当前 5h 窗口满额" if earliest_5h is None else "",
+            reset_text="当前满额" if earliest_5h is None else "",
         )
         wk = QuotaWindow(
             label="本周剩余额度",
             remaining_pct=round(max(0.0, 100.0 - u7), 1),
             used_pct=round(u7, 1),
             resets_at_ts=(earliest_7d + SEVEN_DAYS_S) if earliest_7d is not None else None,
-            reset_text="当前本周窗口满额" if earliest_7d is None else "",
+            reset_text="本周满额" if earliest_7d is None else "",
         )
+        src = "自定义预算" if provider.lower() in _CUSTOM_BUDGETS else "滚动估算"
         return AgentQuota(
             has_limit=True,
             five_hour=fh,
@@ -169,7 +201,7 @@ def build_usage_or_budget_quota(
             steps_7d=steps_7d,
             is_official=False,
             note=f"5h {format_tokens(tok_5h)} / 7d {format_tokens(tok_7d)}",
-            source="自定义预算",
+            source=src,
             updated_at=t,
         )
 

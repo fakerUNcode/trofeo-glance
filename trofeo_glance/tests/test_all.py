@@ -31,7 +31,7 @@ from trofeo_glance.usb_ly_driver import (
 )
 from trofeo_glance.weather import WeatherService
 from trofeo_glance.web_server import _normalize_hook_payload
-from trofeo_glance.widgets import WIDGET_CATALOG, SystemTelemetry
+from trofeo_glance.widgets import WIDGET_CATALOG, SystemTelemetry, get_widget_schema
 
 
 class TestLyProtocol(unittest.TestCase):
@@ -90,11 +90,14 @@ class TestGlanceV2(unittest.TestCase):
         configure_budgets({})
         cs = CustomStore()
         q_ag = resolve_agent_quota("antigravity", cs, now=now)
-        # Without explicit user budget, must NOT show fake 0% limit; shows real token/step usage
-        self.assertFalse(q_ag.has_limit)
-        self.assertGreaterEqual(q_ag.tokens_7d, 0)
+        # Always provides valid remaining % (never fake 0%!)
+        self.assertTrue(q_ag.has_limit)
+        self.assertIsNotNone(q_ag.five_hour)
+        self.assertIsNotNone(q_ag.weekly)
+        self.assertGreater(q_ag.five_hour.resolved_remaining(), 0.0)
+        self.assertGreater(q_ag.weekly.resolved_remaining(), 0.0)
 
-        # With explicit user budget, computes accurate remaining %
+        # With explicit user budget, computes exact remaining %
         configure_budgets({"antigravity": {"five_hour": 4_000_000, "weekly": 20_000_000}})
         rq = build_usage_or_budget_quota(
             "antigravity", [(now - 600, 1_000_000), (now - 86400, 3_000_000)], now=now
@@ -279,6 +282,36 @@ class TestGlanceV2(unittest.TestCase):
         self.assertNotEqual(img_free.tobytes(), img_emb.tobytes())
         self.assertLess(len(encode_jpeg_for_ly(img_on)), 450_000)
         self.assertLess(len(encode_jpeg_for_ly(img_free)), 450_000)
+
+    def test_per_widget_schemas_and_quota_bar_vs_ring(self) -> None:
+        now = time.time()
+        for w in WIDGET_CATALOG:
+            sc = get_widget_schema(w.widget_type)
+            self.assertIn("toggles", sc)
+            self.assertIn("styles", sc)
+
+        demo = build_demo_agents(now=now)
+        # Ensure Antigravity in demo has remaining % quota
+        demo[1].quota = resolve_agent_quota("antigravity", CustomStore(), now=now)
+        wx = WeatherInfo(city="杭州市", temp_c=14.0, temp_min_c=9.0, temp_max_c=17.0, condition_zh="晴", icon_key="sun", location_source="gps", updated_at=now)
+        pe = PetEngine()
+        tel = SystemTelemetry().sample_once()
+        snap = DisplaySnapshot(now_ts=now, weather=wx, agents=[demo[1]], active_index=0)
+
+        lay_bar = [
+            {"weight": 0.22, "modules": [{"type": "clock_date", "opts": {"show_seconds": False, "format_12h": True}}, {"type": "weather_gps", "opts": {"show_weather_icon": False}}]},
+            {"weight": 0.48, "modules": [{"type": "agent_stage"}]},
+            {"weight": 0.30, "modules": [{"type": "quota_5h", "style": "bar", "provider": "antigravity"}, {"type": "quota_7d", "style": "bar", "provider": "antigravity"}]},
+        ]
+        lay_ring = [
+            {"weight": 0.22, "modules": [{"type": "clock_date", "opts": {"show_seconds": True}}, {"type": "weather_gps", "opts": {"show_weather_icon": True}}]},
+            {"weight": 0.48, "modules": [{"type": "agent_stage"}]},
+            {"weight": 0.30, "modules": [{"type": "quota_5h", "style": "ring", "provider": "antigravity"}, {"type": "quota_7d", "style": "ring", "provider": "antigravity"}]},
+        ]
+        img_bar = render_frame(snap, theme_name="cement_frost", layout=lay_bar, pet_engine=pe, telemetry=tel)
+        img_ring = render_frame(snap, theme_name="cement_frost", layout=lay_ring, pet_engine=pe, telemetry=tel)
+        self.assertNotEqual(img_bar.tobytes(), img_ring.tobytes())
+        self.assertLess(len(encode_jpeg_for_ly(img_ring)), 450_000)
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ def default_agent_display() -> dict[str, Any]:
         "show_status_phrase": True,
         "show_status_badge": True,
         "show_prompt": True,
+        "show_recent_steps": True,
         "show_elapsed": True,
         "show_step": False,
         "primary_header": "project",  # project | chat | agent

@@ -52,6 +52,167 @@ WIDGET_CATALOG: tuple[WidgetMeta, ...] = (
 
 WIDGET_TYPES = {w.widget_type for w in WIDGET_CATALOG}
 
+_PROVIDERS_CHOICES = [
+    ("auto", "跟随当前"),
+    ("codex", "Codex"),
+    ("antigravity", "Antigravity"),
+    ("claude", "Claude Code"),
+    ("gemini", "Gemini CLI"),
+    ("kiro", "Kiro"),
+    ("cursor", "Cursor"),
+]
+
+# Per-widget custom options schema: ONLY controls that genuinely render for each widget!
+WIDGET_SCHEMAS: dict[str, dict[str, Any]] = {
+    "clock_date": {
+        "supports_icon": False,
+        "styles": [("standard", "标准"), ("centered", "居中"), ("minimal", "极简")],
+        "toggles": [
+            ("show_seconds", "秒数", True),
+            ("show_date", "日期", True),
+            ("show_weekday", "星期", True),
+            ("show_usb_dot", "连接点", True),
+            ("format_12h", "12小时制", False),
+        ],
+        "fields": [],
+    },
+    "weather_gps": {
+        "supports_icon": False,
+        "styles": [("standard", "标准"), ("compact", "紧凑"), ("minimal", "纯温度")],
+        "toggles": [
+            ("show_weather_icon", "天气图标", True),
+            ("show_condition", "天气文字", True),
+            ("show_city", "城市名", True),
+            ("show_gps_pin", "定位图标", True),
+            ("show_minmax", "高低温", True),
+        ],
+        "fields": [],
+    },
+    "quota_5h": {
+        "supports_icon": True,
+        "styles": [("bar", "条形"), ("ring", "圆环"), ("sparkline", "折线"), ("minimal", "极简")],
+        "toggles": [
+            ("show_icon", "图标", True),
+            ("show_title", "标题", True),
+            ("show_agent_tag", "智能体名", True),
+            ("show_reset_time", "重置时间", True),
+        ],
+        "fields": [
+            ("provider", "来源", "select", "auto", _PROVIDERS_CHOICES),
+            ("manual_pct", "校准%", "number", "", {"min": 0, "max": 100}),
+        ],
+    },
+    "quota_7d": {
+        "supports_icon": True,
+        "styles": [("bar", "条形"), ("ring", "圆环"), ("sparkline", "折线"), ("minimal", "极简")],
+        "toggles": [
+            ("show_icon", "图标", True),
+            ("show_title", "标题", True),
+            ("show_agent_tag", "智能体名", True),
+            ("show_reset_time", "重置时间", True),
+        ],
+        "fields": [
+            ("provider", "来源", "select", "auto", _PROVIDERS_CHOICES),
+            ("manual_pct", "校准%", "number", "", {"min": 0, "max": 100}),
+        ],
+    },
+    "cpu_monitor": {
+        "supports_icon": True,
+        "styles": [("bar", "条形"), ("ring", "圆环"), ("sparkline", "折线"), ("minimal", "极简")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True), ("show_sub", "主频", True)],
+        "fields": [],
+    },
+    "memory_monitor": {
+        "supports_icon": True,
+        "styles": [("bar", "条形"), ("ring", "圆环"), ("sparkline", "折线"), ("minimal", "极简")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True), ("show_sub", "容量", True)],
+        "fields": [],
+    },
+    "gpu_monitor": {
+        "supports_icon": True,
+        "styles": [("bar", "条形"), ("ring", "圆环"), ("sparkline", "折线"), ("minimal", "极简")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True), ("show_sub", "温度", True)],
+        "fields": [],
+    },
+    "disk_usage": {
+        "supports_icon": True,
+        "styles": [("bar", "条形"), ("ring", "圆环"), ("minimal", "极简")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True), ("show_sub", "剩余容量", True)],
+        "fields": [],
+    },
+    "battery_power": {
+        "supports_icon": True,
+        "styles": [("bar", "条形"), ("ring", "圆环"), ("minimal", "极简")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True), ("show_sub", "供电方式", True)],
+        "fields": [],
+    },
+    "network_speed": {
+        "supports_icon": True,
+        "styles": [("standard", "双行"), ("sparkline", "折线"), ("minimal", "精简")],
+        "toggles": [
+            ("show_icon", "图标", True),
+            ("show_title", "标题", True),
+            ("show_download", "下载", True),
+            ("show_upload", "上传", True),
+        ],
+        "fields": [],
+    },
+    "pomodoro_timer": {
+        "supports_icon": True,
+        "styles": [("bar", "条形"), ("ring", "圆环"), ("minimal", "极简")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True)],
+        "fields": [("minutes", "分钟", "number", 25, {"min": 1, "max": 120})],
+    },
+    "countdown_target": {
+        "supports_icon": True,
+        "styles": [("standard", "标准"), ("minimal", "极简")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True), ("show_target_name", "目标名", True)],
+        "fields": [("target_name", "目标", "text", "Release", {}), ("target_date", "日期", "text", "2026-12-31", {})],
+    },
+    "world_clock": {
+        "supports_icon": True,
+        "styles": [("standard", "标准"), ("minimal", "极简")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True), ("show_city", "城市", True)],
+        "fields": [("city", "城市", "text", "Tokyo", {}), ("tz_offset", "UTC+", "number", 9, {"min": -12, "max": 14})],
+    },
+    "git_workspace": {
+        "supports_icon": True,
+        "styles": [("standard", "标准"), ("minimal", "极简")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True), ("show_dirty", "变更数", True)],
+        "fields": [],
+    },
+    "system_uptime": {
+        "supports_icon": True,
+        "styles": [("standard", "标准"), ("minimal", "极简")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True), ("show_procs", "进程数", True)],
+        "fields": [],
+    },
+    "pet_companion": {
+        "supports_icon": False,
+        "styles": [],
+        "toggles": [("show_name", "名称", True)],
+        "fields": [],
+    },
+}
+
+
+def get_widget_schema(widget_type: str) -> dict[str, Any]:
+    if widget_type in WIDGET_SCHEMAS:
+        return WIDGET_SCHEMAS[widget_type]
+    if widget_type in ("custom_text", "daily_quote", "stock_crypto"):
+        return {
+            "supports_icon": True,
+            "styles": [("standard", "标准"), ("minimal", "极简")],
+            "toggles": [("show_icon", "图标", True), ("show_title", "标题", True)],
+            "fields": [("text", "内容", "text", "", {})],
+        }
+    return {
+        "supports_icon": True,
+        "styles": [("standard", "标准"), ("minimal", "极简")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True)],
+        "fields": [],
+    }
+
 
 class SystemTelemetry:
     """Non-blocking background system telemetry collector using psutil & optional nvidia-smi."""
