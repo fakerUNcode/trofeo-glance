@@ -48,6 +48,8 @@ DEFAULT_WIDGET_ICONS: dict[str, str] = {
     "weather_gps": "globe",
     "agent_stage": "sparkle",
     "agent_board": "chart",
+    "quota_5h": "hourglass",
+    "quota_7d": "pie",
     "pet_companion": "sparkle",
     "quota_summary": "pie",
     "git_workspace": "git",

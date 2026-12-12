@@ -15,8 +15,10 @@
   "usb_enabled": true,
   "demo_mode": false,
   "active_recent_window_s": 1800,
+  "pet_enabled": true,
   "pet_id": "default_futaba",
   "pet_position": "agent_br",
+  "pet_anchor": "br",
   "pet_scale": 1.0,
   "quota_budgets": {}
 }

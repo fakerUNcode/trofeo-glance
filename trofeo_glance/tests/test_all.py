@@ -248,6 +248,33 @@ class TestGlanceV2(unittest.TestCase):
             self.assertEqual(img.size, (WIDTH, HEIGHT))
             self.assertLess(len(encode_jpeg_for_ly(img)), 450_000)
 
+    def test_quota_5h_7d_widgets_and_pet_controls(self) -> None:
+        now = time.time()
+        demo = build_demo_agents(now=now)
+        wx = WeatherInfo(city="杭州市", temp_c=14.0, temp_min_c=9.0, temp_max_c=17.0, condition_zh="晴", icon_key="sun", location_source="gps", updated_at=now)
+        pe = PetEngine()
+        tel = SystemTelemetry().sample_once()
+        snap = DisplaySnapshot(now_ts=now, weather=wx, agents=demo[:2], active_index=0)
+
+        lay = [
+            {"weight": 0.22, "modules": [{"type": "clock_date"}, {"type": "weather_gps"}]},
+            {"weight": 0.48, "modules": [{"type": "agent_stage"}]},
+            {
+                "weight": 0.30,
+                "modules": [
+                    {"type": "quota_5h", "style": "ring", "icon": "hourglass", "provider": "codex"},
+                    {"type": "quota_7d", "style": "bar", "icon": "pie", "provider": "auto"},
+                    {"type": "cpu_monitor", "style": "ring", "icon": "chip"},
+                    {"type": "pet_companion"},
+                ],
+            },
+        ]
+        img_on = render_frame(snap, theme_name="cement_frost", layout=lay, pet_engine=pe, pet_enabled=True, pet_position="col:0", pet_anchor="bl", telemetry=tel)
+        img_off = render_frame(snap, theme_name="cement_frost", layout=lay, pet_engine=pe, pet_enabled=False, pet_position="col:0", pet_anchor="bl", telemetry=tel)
+        self.assertEqual(img_on.size, (WIDTH, HEIGHT))
+        self.assertNotEqual(img_on.tobytes(), img_off.tobytes())
+        self.assertLess(len(encode_jpeg_for_ly(img_on)), 450_000)
+
 
 if __name__ == "__main__":
     unittest.main()

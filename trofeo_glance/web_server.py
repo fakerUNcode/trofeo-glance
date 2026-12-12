@@ -282,15 +282,36 @@ _STUDIO_HTML = """<!doctype html>
   <div id="tabPets" class="panel glass-card">
     <div class="grid2">
       <div class="subcard">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <b>桌面宠物</b>
+          <button id="petEnableBtn" class="chip-toggle on" onclick="togglePetEnabled()">✓ 已开启显示</button>
+        </div>
         <div id="petsList" class="row"></div>
-        <label>位置</label>
-        <select id="petPos" onchange="savePetCfg()">
-          <option value="agent_br">智能体右下角</option>
-          <option value="board_br">Board 右下角</option>
-          <option value="clock_br">时钟右下角</option>
-          <option value="dedicated">独立模块</option>
-          <option value="hidden">隐藏</option>
-        </select>
+        <div class="row" style="margin-top:6px;">
+          <div style="flex:1">
+            <label>嵌入位置</label>
+            <select id="petPos" onchange="savePetCfg()">
+              <option value="agent_br">智能体区</option>
+              <option value="board_br">Board 区</option>
+              <option value="clock_br">时钟区</option>
+              <option value="dedicated">仅独立模块</option>
+              <option value="col:0">第 1 栏</option>
+              <option value="col:1">第 2 栏</option>
+              <option value="col:2">第 3 栏</option>
+              <option value="col:3">第 4 栏</option>
+            </select>
+          </div>
+          <div style="flex:1">
+            <label>停靠锚点</label>
+            <select id="petAnchor" onchange="savePetCfg()">
+              <option value="br">右下</option>
+              <option value="bl">左下</option>
+              <option value="tr">右上</option>
+              <option value="tl">左上</option>
+              <option value="center">居中</option>
+            </select>
+          </div>
+        </div>
         <label>缩放 <span id="petScaleLbl">1.0x</span></label>
         <input id="petScale" type="range" min="0.5" max="1.6" step="0.1" value="1.0" oninput="document.getElementById('petScaleLbl').textContent=this.value+'x'" onchange="savePetCfg()" />
       </div>
@@ -418,8 +439,15 @@ function syncFormFromCfg() {
   document.getElementById('carousel_interval_s').value = curCfg.carousel_interval_s || 10;
   document.getElementById('weather_city').value = curCfg.weather_city || '';
   document.getElementById('petPos').value = curCfg.pet_position || 'agent_br';
+  document.getElementById('petAnchor').value = curCfg.pet_anchor || 'br';
   document.getElementById('petScale').value = curCfg.pet_scale || 1.0;
   document.getElementById('petScaleLbl').textContent = (curCfg.pet_scale || 1.0) + 'x';
+  const pe = curCfg.pet_enabled !== false;
+  const pb = document.getElementById('petEnableBtn');
+  if (pb) {
+    pb.className = 'chip-toggle ' + (pe ? 'on' : '');
+    pb.textContent = pe ? '✓ 已开启显示' : '已隐藏 (点击开启)';
+  }
 }
 
 async function loadWidgetsAndIcons() {
@@ -590,10 +618,42 @@ function renderInspector() {
     return;
   }
 
-  // Parameter / Info Widget Inspector: Custom Icon + Visualization Style + Label
+  if (mod.type === 'pet_companion') {
+    const pe = curCfg.pet_enabled !== false;
+    ins.innerHTML = `
+      <div class="row" style="justify-content:space-between;">
+        <b>宠物独立槽</b>
+        <div class="row">
+          <button class="chip-toggle ${pe?'on':''}" onclick="togglePetEnabled()">${pe?'✓ 显示中':'已隐藏'}</button>
+          <select onchange="patchConfig({pet_position:this.value}).then(syncFormFromCfg)" style="padding:4px 8px;">
+            <option value="dedicated" ${curCfg.pet_position==='dedicated'?'selected':''}>独立模块</option>
+            <option value="agent_br" ${curCfg.pet_position==='agent_br'?'selected':''}>智能体区</option>
+            <option value="board_br" ${curCfg.pet_position==='board_br'?'selected':''}>Board 区</option>
+            <option value="clock_br" ${curCfg.pet_position==='clock_br'?'selected':''}>时钟区</option>
+          </select>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  // Parameter / Info Widget Inspector: Custom Icon + Visualization Style + Label (+ Provider for quota_5h/quota_7d)
   const curIcon = mod.icon || 'sparkle';
   const curStyle = mod.style || 'bar';
   const styles = [['bar','条形'], ['ring','圆环'], ['sparkline','折线'], ['minimal','极简']];
+  const isQuotaMod = (mod.type === 'quota_5h' || mod.type === 'quota_7d');
+  const curProv = mod.provider || 'auto';
+  const provHtml = isQuotaMod ? `
+    <select onchange="updateSelectedMod({provider:this.value})" style="width:130px;padding:5px 8px;">
+      <option value="auto" ${curProv==='auto'?'selected':''}>跟随当前</option>
+      <option value="codex" ${curProv==='codex'?'selected':''}>Codex</option>
+      <option value="antigravity" ${curProv==='antigravity'?'selected':''}>Antigravity</option>
+      <option value="claude" ${curProv==='claude'?'selected':''}>Claude Code</option>
+      <option value="gemini" ${curProv==='gemini'?'selected':''}>Gemini CLI</option>
+      <option value="kiro" ${curProv==='kiro'?'selected':''}>Kiro</option>
+      <option value="cursor" ${curProv==='cursor'?'selected':''}>Cursor</option>
+    </select>
+  ` : '';
   ins.innerHTML = `
     <div class="row" style="justify-content:space-between;">
       <div class="row">
@@ -601,7 +661,8 @@ function renderInspector() {
         ${styles.map(([sk, sl]) => `<button class="chip-toggle ${curStyle===sk?'on':''}" onclick="updateSelectedMod({style:'${sk}'})">${sl}</button>`).join('')}
       </div>
       <div class="row">
-        <input value="${mod.label || ''}" placeholder="自定义标题" style="width:140px;padding:5px 8px;" onchange="updateSelectedMod({label:this.value.trim()})" />
+        ${provHtml}
+        <input value="${mod.label || ''}" placeholder="自定义标题" style="width:120px;padding:5px 8px;" onchange="updateSelectedMod({label:this.value.trim()})" />
       </div>
     </div>
     <div class="icon-picker">
@@ -723,8 +784,21 @@ async function loadPets() {
     list.appendChild(c);
   });
 }
+async function togglePetEnabled() {
+  const nextVal = !(curCfg.pet_enabled !== false);
+  const pos = (nextVal && curCfg.pet_position === 'hidden') ? 'agent_br' : curCfg.pet_position;
+  await patchConfig({pet_enabled: nextVal, pet_position: pos});
+  syncFormFromCfg();
+  renderInspector();
+}
 async function savePetCfg() {
-  await patchConfig({pet_position: document.getElementById('petPos').value, pet_scale: Number(document.getElementById('petScale').value)});
+  await patchConfig({
+    pet_enabled: true,
+    pet_position: document.getElementById('petPos').value,
+    pet_anchor: document.getElementById('petAnchor').value,
+    pet_scale: Number(document.getElementById('petScale').value),
+  });
+  syncFormFromCfg();
 }
 async function importPetUrl() {
   const u = document.getElementById('petUrl').value.trim();

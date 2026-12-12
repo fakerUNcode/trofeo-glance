@@ -25,6 +25,8 @@ WIDGET_CATALOG: tuple[WidgetMeta, ...] = (
     WidgetMeta("weather_gps", "GPS 实时天气", "时间与环境", "Windows 原生 GPS 定位与实况气象"),
     WidgetMeta("agent_stage", "智能体双屏舞台", "智能体", "单项目特写 / 2项目 1:1 左右分屏 / 多项目滚动"),
     WidgetMeta("agent_board", "Board 综合看板", "智能体", "额度与真实消耗、当前模型、工作 Step"),
+    WidgetMeta("quota_5h", "5小时额度", "智能体", "当前或指定智能体 5h 剩余额度"),
+    WidgetMeta("quota_7d", "本周额度", "智能体", "当前或指定智能体本周 7 天剩余额度"),
     WidgetMeta("pet_companion", "桌面宠物独立槽", "智能体", "全尺寸展示佐仓双叶或自定义 PetDex 宠物"),
     WidgetMeta("quota_summary", "双窗口额度总览", "智能体", "同屏对比 Codex 与 Antigravity 5h/周数据"),
     WidgetMeta("git_workspace", "Git 工作区状态", "开发工具", "当前工作目录分支与未提交变更统计"),

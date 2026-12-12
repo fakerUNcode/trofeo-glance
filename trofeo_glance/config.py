@@ -180,8 +180,10 @@ class AppConfig:
     usb_enabled: bool = True
     demo_mode: bool = False
     active_recent_window_s: int = 1800
+    pet_enabled: bool = True
     pet_id: str = "default_futaba"
     pet_position: str = "agent_br"
+    pet_anchor: str = "br"  # br | bl | tr | tl | center
     pet_scale: float = 1.0
     agent_display: dict[str, Any] = field(default_factory=default_agent_display)
     board_display: dict[str, Any] = field(default_factory=default_board_display)
@@ -204,7 +206,9 @@ class AppConfig:
         rot = str(self.rotation).lower()
         if rot not in ("auto", "0", "90", "180", "270"):
             rot = "auto"
-        pos = self.pet_position if self.pet_position in ("agent_br", "board_br", "clock_br", "dedicated", "hidden") else "agent_br"
+        valid_pos = ("dedicated", "agent_br", "board_br", "clock_br", "col:0", "col:1", "col:2", "col:3", "hidden")
+        pos = self.pet_position if self.pet_position in valid_pos else "agent_br"
+        anc = self.pet_anchor if self.pet_anchor in ("br", "bl", "tr", "tl", "center") else "br"
         lay = self.layout if (isinstance(self.layout, list) and len(self.layout) >= 1) else default_layout()
         ag_disp = default_agent_display()
         if isinstance(self.agent_display, dict):
@@ -229,8 +233,10 @@ class AppConfig:
             usb_enabled=bool(self.usb_enabled),
             demo_mode=bool(self.demo_mode),
             active_recent_window_s=max(60, min(86400, int(self.active_recent_window_s))),
+            pet_enabled=bool(self.pet_enabled) and pos != "hidden",
             pet_id=str(self.pet_id or "default_futaba"),
             pet_position=pos,
+            pet_anchor=anc,
             pet_scale=max(0.5, min(1.6, float(self.pet_scale))),
             agent_display=ag_disp,
             board_display=bd_disp,

@@ -509,8 +509,10 @@ def render_frame(
     frost_blur: int = 12,
     frost_opacity: float = 0.74,
     pet_engine: Optional[PetEngine] = None,
+    pet_enabled: bool = True,
     pet_id: str = "default_futaba",
     pet_position: str = "agent_br",
+    pet_anchor: str = "br",
     pet_scale: float = 1.0,
     telemetry: Optional[dict[str, Any]] = None,
     widget_prefs: Optional[dict[str, Any]] = None,
@@ -543,8 +545,10 @@ def render_frame(
         "blurred": blurred,
         "frost_opacity": frost_opacity,
         "pet_engine": pet_engine,
+        "pet_enabled": bool(pet_enabled),
         "pet_id": pet_id,
         "pet_position": pet_position,
+        "pet_anchor": pet_anchor,
         "pet_scale": pet_scale,
         "telemetry": telemetry or {},
         "widget_prefs": widget_prefs or {},
@@ -553,6 +557,7 @@ def render_frame(
     }
 
     cur_x = pad_x
+    active_status = snapshot.current_agent.status if snapshot.current_agent else AgentStatus.IDLE
     for idx_c, col in enumerate(cols):
         w_ratio = max(0.08, float(col.get("weight") or 0.25)) / total_w
         cw = (WIDTH - pad_x - cur_x) if idx_c == len(cols) - 1 else int(round(avail_w * w_ratio))
@@ -560,6 +565,7 @@ def render_frame(
         rects = _compute_module_rects(cur_x, pad_y, cw, avail_h, len(mods))
         for mod, (mx, my, mw, mh) in zip(mods, rects):
             _render_module(canvas, mx, my, mw, mh, mod, ctx)
+        _paste_pet_if_targeted(canvas, f"col:{idx_c}", cur_x, pad_y, cw, avail_h, active_status, ctx)
         cur_x += cw + gutter
 
     return canvas.convert("RGB")
@@ -613,8 +619,10 @@ def render_widget_thumbnail(
         "blurred": blurred.crop((0, 0, W_T, H_T)),
         "frost_opacity": 0.78,
         "pet_engine": pet_engine,
+        "pet_enabled": True,
         "pet_id": "default_futaba",
         "pet_position": "dedicated" if widget_type == "pet_companion" else "hidden",
+        "pet_anchor": "br",
         "pet_scale": 1.0,
         "telemetry": telemetry or {"cpu_pct": 24, "cpu_freq_ghz": 3.8, "cpu_history": [16, 22, 19, 31, 24, 28, 24], "mem_pct": 42, "mem_used_gb": 26.8, "mem_total_gb": 64.0, "disk_pct": 54, "disk_free_gb": 420, "net_up_kbps": 180, "net_down_kbps": 2400, "battery_pct": 88, "battery_plugged": True, "uptime_s": 36000, "proc_count": 185, "top_proc": "Antigravity (12%)", "git_branch": "main", "git_dirty": 2, "gpu_util": 35, "gpu_temp": 52, "gpu_mem_pct": 28, "gpu_name": "RTX GPU"},
         "widget_prefs": {"pomodoro_min": 25, "countdown_title": "Release", "countdown_date": "2026-12-31", "world_city": "Tokyo", "world_tz_offset": 9, "todo_items": ["重构双屏状态", "发布 Release"], "custom_note": "Stay focused.", "stock_symbol": "NVDA +2.4%"},
@@ -635,6 +643,8 @@ def _paste_pet_if_targeted(
     status: AgentStatus,
     ctx: dict[str, Any],
 ) -> None:
+    if not ctx.get("pet_enabled", True) or ctx["pet_position"] == "hidden":
+        return
     if ctx["pet_position"] != target_slot or ctx["pet_engine"] is None:
         return
     snap: DisplaySnapshot = ctx["snapshot"]
@@ -642,8 +652,20 @@ def _paste_pet_if_targeted(
     pet_img = ctx["pet_engine"].get_frame(ctx["pet_id"], status, snap.now_ts, target_h)
     if pet_img is None:
         return
-    px = x + w - pet_img.width - 14
-    py = y + h - pet_img.height - 8
+
+    anc = str(ctx.get("pet_anchor") or "br")
+    pad_x, pad_y = 14, 10
+    if anc == "bl":
+        px, py = x + pad_x, y + h - pet_img.height - pad_y
+    elif anc == "tr":
+        px, py = x + w - pet_img.width - pad_x, y + pad_y
+    elif anc == "tl":
+        px, py = x + pad_x, y + pad_y
+    elif anc == "center":
+        px, py = x + (w - pet_img.width) // 2, y + (h - pet_img.height) // 2
+    else:  # br
+        px, py = x + w - pet_img.width - pad_x, y + h - pet_img.height - pad_y
+
     canvas.alpha_composite(pet_img, (max(x + 4, px), max(y + 4, py)))
 
 
@@ -803,7 +825,8 @@ def _draw_agent_stage(
     pane_h = h - (36 if show_rail else 0)
 
     _draw_split_agent_pane(canvas, x, y, half_w, pane_h, left_ag, snap, theme, ctx, reserve_pet=False, is_hero=True)
-    _draw_split_agent_pane(canvas, x + half_w + split_gap, y, w - half_w - split_gap, pane_h, right_ag, snap, theme, ctx, reserve_pet=(ctx["pet_position"] == "agent_br"), is_hero=False)
+    pet_on_right = bool(ctx.get("pet_enabled", True)) and ctx["pet_position"] == "agent_br" and ctx.get("pet_anchor", "br") == "br"
+    _draw_split_agent_pane(canvas, x + half_w + split_gap, y, w - half_w - split_gap, pane_h, right_ag, snap, theme, ctx, reserve_pet=pet_on_right, is_hero=False)
 
     if show_rail:
         draw = ImageDraw.Draw(canvas)
@@ -993,7 +1016,7 @@ def _draw_single_agent_card(
     if compact:
         return
 
-    pet_reserve = 136 if ctx["pet_position"] == "agent_br" else 0
+    pet_reserve = 136 if (bool(ctx.get("pet_enabled", True)) and ctx["pet_position"] == "agent_br" and ctx.get("pet_anchor", "br") == "br") else 0
     _draw_structured_digest(draw, ix, cy + 4, w - 64 - pet_reserve, y + h - 18, agent, snap, theme, ag_cfg, compact=False)
 
 
@@ -1236,6 +1259,10 @@ def _draw_pet_companion(
 ) -> None:
     _composite_frosted_panel(canvas, ctx["blurred"], x, y, w, h, theme, ctx["frost_opacity"])
     draw = ImageDraw.Draw(canvas)
+    if not ctx.get("pet_enabled", True):
+        f_off = _load_font("cjk_reg", 18)
+        draw.text((x + 20, y + h // 2 - 10), "—", font=f_off, fill=hex_to_rgba(theme.ink_muted))
+        return
     ag = snap.current_agent
     st = ag.status if ag else AgentStatus.IDLE
     pe: Optional[PetEngine] = ctx["pet_engine"]
@@ -1398,6 +1425,44 @@ def _draw_info_widget(
         br = tel.get("git_branch") or "main"
         dirty = int(tel.get("git_dirty") or 0)
         render_metric_widget("Git", br, None, theme.accent_primary, sub_text=f"{dirty} dirty" if dirty else "clean")
+    elif mtype in ("quota_5h", "quota_7d"):
+        is_5h = mtype == "quota_5h"
+        prov_filter = str(mod.get("provider") or "auto").lower()
+        target_ag = snap.current_agent
+        if prov_filter != "auto":
+            matched = next((a for a in snap.agents if a.provider == prov_filter), None)
+            if matched is not None:
+                target_ag = matched
+            else:
+                from ..collectors.custom_store import CustomStore
+                from ..quota_engine import resolve_agent_quota
+                from ..agent_registry import resolve_agent_spec
+
+                sp = resolve_agent_spec(prov_filter)
+                q_direct = resolve_agent_quota(sp.provider, CustomStore(), now=snap.now_ts)
+                target_ag = AgentState(agent_id=sp.provider, provider=sp.provider, display_name=sp.display_name, quota=q_direct)
+
+        default_t = "5小时额度" if is_5h else "本周额度"
+        if target_ag is None:
+            render_metric_widget(default_t, "—", None, theme.ink_muted)
+            return
+        q = target_ag.quota
+        tag_nm = target_ag.display_name
+        if q.has_limit:
+            win = q.five_hour if is_5h else q.weekly
+            if win is None:
+                render_metric_widget(default_t, "—", None, theme.ink_muted, tag_nm)
+                return
+            rem = win.resolved_remaining()
+            col = _quota_color(rem, theme)
+            pct_s = f"{round(rem)}%" if rem is not None else "--%"
+            rst_s = win.resolved_reset_text(snap.now_ts)
+            render_metric_widget(default_t, pct_s, rem, col, tag_nm, sub_text=rst_s)
+        else:
+            tok_val = q.tokens_5h if is_5h else q.tokens_7d
+            steps_val = q.steps_5h if is_5h else q.steps_7d
+            val_s = format_tokens(tok_val) if tok_val else "0"
+            render_metric_widget("5h 用量" if is_5h else "本周用量", val_s, None, theme.accent_primary, tag_nm, sub_text=f"{steps_val} 步")
     elif mtype == "quota_summary":
         top_cy = draw_hdr("额度总览")
         f_sub = _load_font("cjk_reg", 15 if micro else 17)
