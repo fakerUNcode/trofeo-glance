@@ -1,0 +1,95 @@
+"""Trofeo Glance — Unified CLI entrypoint for Daemon, Studio GUI, and Sample Rendering."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+import time
+
+from trofeo_glance.collectors import AgentAggregator
+from trofeo_glance.config import ConfigManager
+from trofeo_glance.daemon_app import run_daemon
+from trofeo_glance.models import DisplaySnapshot
+from trofeo_glance.pet_engine import PetEngine
+from trofeo_glance.quota_engine import configure_budgets
+from trofeo_glance.renderer import render_frame
+from trofeo_glance.weather import WeatherService
+from trofeo_glance.widgets import SystemTelemetry
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Trofeo Glance v2.0 — 利民 9.16 LCD 智能看板")
+    parser.add_argument("--studio", action="store_true", help="打开原生桌面 GUI 设计器")
+    parser.add_argument("--port", type=int, default=None, help="HTTP 端口")
+    parser.add_argument("--no-usb", action="store_true", help="禁用 WinUSB 直驱")
+    parser.add_argument("--demo", action="store_true", help="启用多项目演示模式")
+    parser.add_argument("--theme", type=str, default=None, help="主题 ID（默认 cement_frost）")
+    parser.add_argument("--city", type=str, default=None, help="天气城市")
+    parser.add_argument("--rotation", choices=["auto", "0", "90", "180", "270"], default=None)
+    parser.add_argument("--render-sample", type=str, default=None, help="仅渲染单帧到指定路径并退出")
+    args = parser.parse_args()
+
+    if args.studio:
+        from trofeo_glance.studio_app import launch_studio
+
+        return launch_studio()
+
+    if args.render_sample:
+        cfg_mgr = ConfigManager()
+        patch = {}
+        if args.demo:
+            patch["demo_mode"] = True
+        if args.theme:
+            patch["theme"] = args.theme
+        if args.city is not None:
+            patch["weather_city"] = args.city
+        if patch:
+            cfg_mgr.update(patch)
+        c = cfg_mgr.get()
+        configure_budgets(c.quota_budgets)
+        wx = WeatherService()
+        wx.configure(city=c.weather_city, lat=c.weather_lat, lon=c.weather_lon)
+        agg = AgentAggregator(cfg_mgr)
+        agg.poll_once()
+        agents, idx, prog = agg.get_carousel_state()
+        tel = SystemTelemetry().sample_once()
+        snap = DisplaySnapshot(
+            now_ts=time.time(),
+            weather=wx.refresh_once(),
+            agents=agents,
+            active_index=idx,
+            carousel_progress=prog,
+            usb_connected=False,
+            demo_mode=c.demo_mode,
+        )
+        img = render_frame(
+            snap,
+            theme_name=c.theme,
+            layout=c.layout,
+            frost_blur=c.frost_blur,
+            frost_opacity=c.frost_opacity,
+            pet_engine=PetEngine(),
+            pet_id=c.pet_id,
+            pet_position=c.pet_position,
+            pet_scale=c.pet_scale,
+            telemetry=tel,
+            widget_prefs=c.widget_prefs,
+        )
+        out = Path(args.render_sample)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        img.save(out)
+        print(f"Saved sample frame to {out}")
+        return 0
+
+    return run_daemon(
+        port_override=args.port,
+        no_usb=args.no_usb,
+        demo=args.demo,
+        theme_override=args.theme,
+        city_override=args.city,
+        rotation_override=args.rotation,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

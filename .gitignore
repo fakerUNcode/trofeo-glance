@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+build/
+dist/
+*.spec
+weather_cache.json
+custom_themes.json
+custom_pets/
+daemon.log
+.vscode/
+.idea/
