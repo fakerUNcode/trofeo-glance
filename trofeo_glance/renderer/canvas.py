@@ -1,4 +1,4 @@
-"""1920x462 Cross-platform Company-Design-Language Frosted Glass Renderer & Widget Thumbnailer."""
+"""1920x462 Adaptive Frosted-Glass Renderer (2x2 Sub-Grid, Auto-Fit Fonts, Ring/Sparkline & Structured Agent Digest)."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -10,6 +10,8 @@ from typing import Any, Optional
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from ..agent_registry import resolve_agent_spec
+from ..collectors.utils import format_clean_digest
+from ..config import default_agent_display, default_board_display
 from ..design_themes import DesignTheme, get_design_theme
 from ..models import AgentState, AgentStatus, DisplaySnapshot, format_elapsed
 from ..pet_engine import PetEngine
@@ -21,6 +23,7 @@ from .icons import (
     render_weather_icon,
 )
 from .theme import blend_hex, hex_to_rgba
+from .widget_icons import DEFAULT_WIDGET_ICONS, render_widget_icon
 
 WIDTH = 1920
 HEIGHT = 462
@@ -28,7 +31,6 @@ HEIGHT = 462
 _WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 _KINOKU_NO_START = set("，。、！？；：）)】」』.,!?;:)]}")
 
-# Cross-platform font search lists (Windows + macOS + Linux fallback)
 _CJK_BOLD_CANDIDATES = (
     r"C:\Windows\Fonts\msyhbd.ttc",
     r"C:\Windows\Fonts\Dengb.ttf",
@@ -76,7 +78,7 @@ def _pick_font_path(candidates: tuple[str, ...]) -> Optional[str]:
     return None
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=192)
 def _load_font(kind: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     table = {
         "cjk_bold": _CJK_BOLD_CANDIDATES,
@@ -108,7 +110,6 @@ def _theme_num_font(theme: DesignTheme, size: int) -> ImageFont.FreeTypeFont | I
 
 
 def _theme_text_font(theme: DesignTheme, text: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    """Pick theme-styled font that is guaranteed to contain glyphs for `text` (zero □ boxes!)."""
     if _has_cjk(text):
         if theme.font_style == "editorial_serif":
             return _load_font("serif_cjk", size)
@@ -125,6 +126,31 @@ def _text_width(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont)
         return 0.0
     box = draw.textbbox((0, 0), text, font=font)
     return float(box[2] - box[0])
+
+
+def _text_height(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> float:
+    if not text:
+        return 0.0
+    box = draw.textbbox((0, 0), text, font=font)
+    return float(box[3] - box[1])
+
+
+def _fit_font(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    theme: DesignTheme,
+    max_px: int,
+    min_px: int,
+    max_w: float,
+    max_h: float = 999.0,
+    prefer_num: bool = True,
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Adaptively shrink font size so text never clips or overflows inside any cell."""
+    for sz in range(max_px, min_px - 1, -2):
+        f = _theme_num_font(theme, sz) if (prefer_num and not _has_cjk(text)) else _theme_text_font(theme, text, sz)
+        if _text_width(draw, text, f) <= max_w and _text_height(draw, text, f) <= max_h:
+            return f
+    return _theme_num_font(theme, min_px) if (prefer_num and not _has_cjk(text)) else _theme_text_font(theme, text, min_px)
 
 
 def _truncate_text(
@@ -188,7 +214,7 @@ def _draw_progress_bar(
     bar_style: str = "capsule",
 ) -> None:
     if bar_style == "segmented":
-        segs = 14
+        segs = max(6, min(14, w // 14))
         gap = 4
         sw = max(4, (w - (segs - 1) * gap) // segs)
         filled = int(round((max(0.0, min(100.0, pct or 0.0)) / 100.0) * segs))
@@ -207,15 +233,73 @@ def _draw_progress_bar(
     draw.rounded_rectangle([x, y, x + fill_w, y + h], radius=rad, fill=fill_col)
 
 
+def _draw_ring_gauge(
+    canvas: Image.Image,
+    cx: int,
+    cy: int,
+    radius: int,
+    pct: Optional[float],
+    track_col: tuple[int, int, int, int],
+    fill_col: tuple[int, int, int, int],
+    center_text: str,
+    text_col: tuple[int, int, int, int],
+    theme: DesignTheme,
+) -> None:
+    """Supersampled anti-aliased ring gauge with centered adaptive metric."""
+    SS = 3
+    box_s = (radius * 2 + 12) * SS
+    ring = Image.new("RGBA", (box_s, box_s), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(ring)
+    pad = 6 * SS
+    stroke = max(6, int(radius * 0.24 * SS))
+    rd.arc([pad, pad, box_s - pad, box_s - pad], start=0, end=360, fill=track_col, width=stroke)
+    val = max(0.0, min(100.0, float(pct or 0.0)))
+    if val > 0:
+        end_deg = -90 + (val / 100.0) * 360.0
+        rd.arc([pad, pad, box_s - pad, box_s - pad], start=-90, end=end_deg, fill=fill_col, width=stroke)
+    ring_final = ring.resize((radius * 2 + 12, radius * 2 + 12), Image.Resampling.LANCZOS)
+    canvas.alpha_composite(ring_final, (cx - radius - 6, cy - radius - 6))
+
+    draw = ImageDraw.Draw(canvas)
+    f_val = _fit_font(draw, center_text, theme, max(16, int(radius * 0.62)), 12, radius * 1.45, radius * 0.9, prefer_num=True)
+    box = draw.textbbox((0, 0), center_text, font=f_val)
+    tw = box[2] - box[0]
+    th = box[3] - box[1]
+    draw.text((cx - tw / 2.0 - box[0], cy - th / 2.0 - box[1]), center_text, font=f_val, fill=text_col)
+
+
+def _draw_sparkline(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    values: list[float],
+    line_col: tuple[int, int, int, int],
+    fill_col: tuple[int, int, int, int],
+) -> None:
+    vals = values if len(values) >= 2 else [20.0, 28.0, 22.0, 35.0, 30.0]
+    lo = min(vals)
+    hi = max(vals)
+    span = max(10.0, hi - lo)
+    pts: list[tuple[float, float]] = []
+    n = len(vals)
+    for i, v in enumerate(vals):
+        px = x + (i / max(1, n - 1)) * w
+        py = y + h - ((v - lo) / span) * (h - 6) - 3
+        pts.append((px, py))
+    poly = [(x, y + h)] + pts + [(x + w, y + h)]
+    draw.polygon(poly, fill=fill_col)
+    draw.line(pts, fill=line_col, width=3, joint="curve")
+
+
 @lru_cache(maxsize=64)
 def _build_ambient_backdrop(theme_id: str, blur_r: int) -> tuple[Image.Image, Image.Image]:
-    """Build company-distinct ambient canvas & frosted blur layer."""
     theme = get_design_theme(theme_id)
     base = Image.new("RGBA", (WIDTH, HEIGHT), hex_to_rgba(theme.bg))
     pat = theme.bg_pattern
 
     if pat == "google_aurora":
-        # Google 4-color aurora soft washes
         blobs = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
         bd = ImageDraw.Draw(blobs)
         bd.ellipse([-120, -160, 620, 440], fill=hex_to_rgba("#4285F4", 95))
@@ -224,9 +308,7 @@ def _build_ambient_backdrop(theme_id: str, blur_r: int) -> tuple[Image.Image, Im
         bd.ellipse([1360, -40, 2060, 520], fill=hex_to_rgba("#34A853", 68))
         blobs = blobs.filter(ImageFilter.GaussianBlur(radius=85))
         base = Image.alpha_composite(base, blobs)
-
     elif pat == "stripe_mesh":
-        # Slanted bold iridescent Stripe mesh ribbon sweeping across canvas
         mesh = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
         md = ImageDraw.Draw(mesh)
         md.polygon([(0, 260), (WIDTH, 40), (WIDTH, 240), (0, 440)], fill=hex_to_rgba("#635BFF", 110))
@@ -234,47 +316,36 @@ def _build_ambient_backdrop(theme_id: str, blur_r: int) -> tuple[Image.Image, Im
         md.polygon([(900, 40), (WIDTH, 0), (WIDTH, 160), (900, 200)], fill=hex_to_rgba("#FF7A59", 75))
         mesh = mesh.filter(ImageFilter.GaussianBlur(radius=65))
         base = Image.alpha_composite(base, mesh)
-
     elif pat == "figma_canvas":
-        # Crisp Figma studio dot-grid
         d = ImageDraw.Draw(base)
         dot_c = hex_to_rgba("#BDBDBD", 190)
         for gy in range(12, HEIGHT, 24):
             for gx in range(12, WIDTH, 24):
                 d.rectangle([gx, gy, gx + 1, gy + 1], fill=dot_c)
-
     elif pat == "grid":
-        # Vercel / OpenAI / Supabase architectural grid
         d = ImageDraw.Draw(base)
         gc = hex_to_rgba(theme.divider, 140 if not theme.is_dark else 160)
         for gx in range(0, WIDTH, 48):
             d.line([(gx, 0), (gx, HEIGHT)], fill=gc, width=1)
         for gy in range(0, HEIGHT, 48):
             d.line([(0, gy), (WIDTH, gy)], fill=gc, width=1)
-
     elif pat == "dots":
-        # Linear / Notion precision dot matrix
         d = ImageDraw.Draw(base)
         dc = hex_to_rgba(theme.ink_muted, 85 if theme.is_dark else 75)
         for gy in range(14, HEIGHT, 22):
             for gx in range(14, WIDTH, 22):
                 d.ellipse([gx, gy, gx + 2, gy + 2], fill=dc)
-
     elif pat == "paper_rules":
-        # Claude / Anthropic warm book paper with subtle editorial ruled lines
         d = ImageDraw.Draw(base)
         rc = hex_to_rgba(theme.divider, 130)
         for gy in range(28, HEIGHT, 36):
             d.line([(0, gy), (WIDTH, gy)], fill=rc, width=1)
-
     elif pat == "scanlines":
         d = ImageDraw.Draw(base)
         sc = hex_to_rgba(theme.accent_primary, 24)
         for gy in range(0, HEIGHT, 6):
             d.line([(0, gy), (WIDTH, gy)], fill=sc, width=1)
-
     else:
-        # Soft luminous ambient blobs (Cement Frost / Apple / Radial Glow)
         blobs = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
         bd = ImageDraw.Draw(blobs)
         b1_a = 155 if not theme.is_dark else 135
@@ -289,7 +360,7 @@ def _build_ambient_backdrop(theme_id: str, blur_r: int) -> tuple[Image.Image, Im
     return base, blurred
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=96)
 def _rounded_mask(w: int, h: int, r: int) -> Image.Image:
     m = Image.new("L", (w, h), 0)
     ImageDraw.Draw(m).rounded_rectangle([0, 0, w - 1, h - 1], radius=r, fill=255)
@@ -310,7 +381,7 @@ def _composite_frosted_panel(
     border_w: int = 2,
     is_hero: bool = False,
 ) -> None:
-    r = theme.radius
+    r = min(theme.radius, max(2, min(w, h) // 5))
     draw = ImageDraw.Draw(canvas)
     shadow_a = 38 if not theme.is_dark else 95
     if theme.chrome_style not in ("figma_handles", "vercel_crosshair"):
@@ -339,22 +410,17 @@ def _composite_frosted_panel(
         width=border_w,
     )
 
-    # Apply iconic company design-language ornaments
     cs = theme.chrome_style
     if cs == "google_4bar":
         cols = ("#4285F4", "#EA4335", "#FBBC04", "#34A853")
-        seg_pad = 24 if not is_hero else 32
-        seg_w = max(8, (w - seg_pad * 2 - 18) // 4)
+        seg_pad = 16 if w < 300 else (24 if not is_hero else 32)
+        seg_w = max(6, (w - seg_pad * 2 - 18) // 4)
         for i, gc in enumerate(cols):
             sx = x + seg_pad + i * (seg_w + 6)
-            draw.rounded_rectangle([sx, y + 6, sx + seg_w, y + 11], radius=3, fill=hex_to_rgba(gc))
-
+            draw.rounded_rectangle([sx, y + 6, sx + seg_w, y + 10], radius=2, fill=hex_to_rgba(gc))
     elif cs == "claude_spine":
-        # Warm Terracotta book spine bookmark on left edge
-        draw.rounded_rectangle([x + 6, y + 14, x + 12, y + h - 14], radius=3, fill=hex_to_rgba(theme.accent_primary))
-
+        draw.rounded_rectangle([x + 6, y + 12, x + 11, y + h - 12], radius=2, fill=hex_to_rgba(theme.accent_primary))
     elif cs == "figma_handles" and is_hero:
-        # Figma #0D99FF selection outline + 4 white square corner handles + blue dimension pill
         sel = hex_to_rgba("#0D99FF")
         draw.rectangle([x, y, x + w - 1, y + h - 1], outline=sel, width=2)
         hs = 8
@@ -367,20 +433,15 @@ def _composite_frosted_panel(
             dx0 = x + (w - dw) // 2
             draw.rounded_rectangle([dx0, y + h - 11, dx0 + dw, y + h + 8], radius=4, fill=sel)
             draw.text((dx0 + 7, y + h - 10), dim_txt, font=f_dim, fill=(255, 255, 255, 255))
-
     elif cs == "vercel_crosshair":
-        # Crisp '+' registration crosshairs at top-left & top-right corners
         ch = hex_to_rgba(theme.ink_muted, 180)
         for cx, cy in [(x, y), (x + w - 1, y)]:
             draw.line([(cx - 6, cy), (cx + 6, cy)], fill=ch, width=1)
             draw.line([(cx, cy - 6), (cx, cy + 6)], fill=ch, width=1)
-
     elif cs == "linear_beam" and is_hero:
-        # Luminous specular 1px top highlight beam
         draw.line([(x + 28, y + 1), (x + w - 28, y + 1)], fill=hex_to_rgba(theme.accent_primary, 210), width=2)
-
     elif cs == "terminal_cyber":
-        draw.line([(x + 14, y + 1), (x + 110, y + 1)], fill=hex_to_rgba(theme.accent_primary, 240), width=3)
+        draw.line([(x + 14, y + 1), (x + min(110, w - 14), y + 1)], fill=hex_to_rgba(theme.accent_primary, 240), width=3)
 
 
 def _quota_color(pct: Optional[float], theme: DesignTheme) -> str:
@@ -393,9 +454,48 @@ def _quota_color(pct: Optional[float], theme: DesignTheme) -> str:
     return theme.quota_low
 
 
+def _compute_module_rects(x: int, y: int, cw: int, avail_h: int, n_m: int) -> list[tuple[int, int, int, int]]:
+    """Compute adaptive sub-grid rectangles for 1..4 modules (4 -> exact 2x2 square grid!)."""
+    gap = 12
+    if n_m <= 1:
+        return [(x, y, cw, avail_h)]
+    if n_m == 2:
+        if cw > avail_h * 1.45:
+            hw = (cw - gap) // 2
+            return [(x, y, hw, avail_h), (x + hw + gap, y, cw - hw - gap, avail_h)]
+        hh = (avail_h - gap) // 2
+        return [(x, y, cw, hh), (x, y + hh + gap, cw, avail_h - hh - gap)]
+    if n_m == 3:
+        if cw >= 320:
+            hh = (avail_h - gap) // 2
+            hw = (cw - gap) // 2
+            return [
+                (x, y, cw, hh),
+                (x, y + hh + gap, hw, avail_h - hh - gap),
+                (x + hw + gap, y + hh + gap, cw - hw - gap, avail_h - hh - gap),
+            ]
+        rh = (avail_h - 2 * gap) // 3
+        return [
+            (x, y, cw, rh),
+            (x, y + rh + gap, cw, rh),
+            (x, y + 2 * (rh + gap), cw, avail_h - 2 * (rh + gap)),
+        ]
+    # n_m >= 4: clean 2x2 square grid (take top 4)
+    hw = (cw - gap) // 2
+    hh = (avail_h - gap) // 2
+    rw = cw - hw - gap
+    bh = avail_h - hh - gap
+    return [
+        (x, y, hw, hh),
+        (x + hw + gap, y, rw, hh),
+        (x, y + hh + gap, hw, bh),
+        (x + hw + gap, y + hh + gap, rw, bh),
+    ]
+
+
 def _default_layout() -> list[dict[str, Any]]:
     return [
-        {"id": "col_left", "weight": 0.22, "modules": [{"type": "clock_date"}, {"type": "weather_gps"}]},
+        {"id": "col_left", "weight": 0.22, "modules": [{"type": "clock_date", "icon": "clock"}, {"type": "weather_gps", "icon": "globe"}]},
         {"id": "col_center", "weight": 0.54, "modules": [{"type": "agent_stage"}]},
         {"id": "col_right", "weight": 0.24, "modules": [{"type": "agent_board"}]},
     ]
@@ -414,8 +514,10 @@ def render_frame(
     pet_scale: float = 1.0,
     telemetry: Optional[dict[str, Any]] = None,
     widget_prefs: Optional[dict[str, Any]] = None,
+    agent_display: Optional[dict[str, Any]] = None,
+    board_display: Optional[dict[str, Any]] = None,
 ) -> Image.Image:
-    """Render the full 1920x462 frosted-glass dashboard with distinct company design language."""
+    """Render 1920x462 adaptive frosted-glass dashboard."""
     theme = get_design_theme(theme_name)
     base, blurred = _build_ambient_backdrop(theme.theme_id, frost_blur)
     canvas = base.copy()
@@ -428,6 +530,13 @@ def render_frame(
     avail_w = WIDTH - pad_x * 2 - gutter * (len(cols) - 1)
     avail_h = HEIGHT - pad_y * 2
 
+    ag_cfg = default_agent_display()
+    if isinstance(agent_display, dict):
+        ag_cfg.update(agent_display)
+    bd_cfg = default_board_display()
+    if isinstance(board_display, dict):
+        bd_cfg.update(board_display)
+
     ctx = {
         "snapshot": snapshot,
         "theme": theme,
@@ -439,21 +548,18 @@ def render_frame(
         "pet_scale": pet_scale,
         "telemetry": telemetry or {},
         "widget_prefs": widget_prefs or {},
+        "agent_display": ag_cfg,
+        "board_display": bd_cfg,
     }
 
     cur_x = pad_x
     for idx_c, col in enumerate(cols):
         w_ratio = max(0.08, float(col.get("weight") or 0.25)) / total_w
         cw = (WIDTH - pad_x - cur_x) if idx_c == len(cols) - 1 else int(round(avail_w * w_ratio))
-        mods = col.get("modules") or [{"type": "custom_text"}]
-        n_m = len(mods)
-        v_gap = 14
-        mod_avail_h = avail_h - v_gap * (n_m - 1)
-        cur_y = pad_y
-        for idx_m, mod in enumerate(mods):
-            mh = (pad_y + avail_h - cur_y) if idx_m == n_m - 1 else mod_avail_h // n_m
-            _render_module(canvas, cur_x, cur_y, cw, mh, mod, ctx)
-            cur_y += mh + v_gap
+        mods = (col.get("modules") or [{"type": "custom_text"}])[:4]
+        rects = _compute_module_rects(cur_x, pad_y, cw, avail_h, len(mods))
+        for mod, (mx, my, mw, mh) in zip(mods, rects):
+            _render_module(canvas, mx, my, mw, mh, mod, ctx)
         cur_x += cw + gutter
 
     return canvas.convert("RGB")
@@ -465,7 +571,6 @@ def render_widget_thumbnail(
     pet_engine: Optional[PetEngine] = None,
     telemetry: Optional[dict[str, Any]] = None,
 ) -> Image.Image:
-    """Render a crisp 320x160 live preview card for any widget in the Studio picker."""
     from .theme import hex_to_rgba as _rgba
     from ..models import AgentQuota, QuotaWindow, WeatherInfo
 
@@ -476,8 +581,8 @@ def render_widget_thumbnail(
         provider="codex",
         display_name="Codex",
         status=AgentStatus.WORKING,
-        task_title="api-gateway",
-        important_prompt="正在生成路由单元测试…",
+        task_title="重构路由与权限校验",
+        important_prompt="修改文件 router.py",
         elapsed_s=240,
         model_name="gpt-5.3-codex",
         workspace="api-gateway",
@@ -499,23 +604,22 @@ def render_widget_thumbnail(
         usb_connected=True,
     )
     base, blurred = _build_ambient_backdrop(theme.theme_id, 10)
-    # Use a compact 420x210 crop scaled nicely so typography looks sharp in 320x160
     W_T, H_T = 420, 210
     card = Image.new("RGBA", (W_T, H_T), _rgba(theme.bg))
-    patch_bg = base.crop((0, 0, W_T, H_T))
-    patch_blur = blurred.crop((0, 0, W_T, H_T))
-    card.paste(patch_bg, (0, 0))
+    card.paste(base.crop((0, 0, W_T, H_T)), (0, 0))
     ctx = {
         "snapshot": snap,
         "theme": theme,
-        "blurred": patch_blur,
+        "blurred": blurred.crop((0, 0, W_T, H_T)),
         "frost_opacity": 0.78,
         "pet_engine": pet_engine,
         "pet_id": "default_futaba",
         "pet_position": "dedicated" if widget_type == "pet_companion" else "hidden",
         "pet_scale": 1.0,
-        "telemetry": telemetry or {"cpu_pct": 24, "cpu_freq_ghz": 3.8, "mem_pct": 42, "mem_used_gb": 26.8, "mem_total_gb": 64.0, "disk_pct": 54, "disk_free_gb": 420, "net_up_kbps": 180, "net_down_kbps": 2400, "battery_pct": 88, "battery_plugged": True, "uptime_s": 36000, "proc_count": 185, "top_proc": "Antigravity (12%)", "git_branch": "main", "git_dirty": 2, "gpu_util": 35, "gpu_temp": 52, "gpu_mem_pct": 28, "gpu_name": "RTX GPU"},
+        "telemetry": telemetry or {"cpu_pct": 24, "cpu_freq_ghz": 3.8, "cpu_history": [16, 22, 19, 31, 24, 28, 24], "mem_pct": 42, "mem_used_gb": 26.8, "mem_total_gb": 64.0, "disk_pct": 54, "disk_free_gb": 420, "net_up_kbps": 180, "net_down_kbps": 2400, "battery_pct": 88, "battery_plugged": True, "uptime_s": 36000, "proc_count": 185, "top_proc": "Antigravity (12%)", "git_branch": "main", "git_dirty": 2, "gpu_util": 35, "gpu_temp": 52, "gpu_mem_pct": 28, "gpu_name": "RTX GPU"},
         "widget_prefs": {"pomodoro_min": 25, "countdown_title": "Release", "countdown_date": "2026-12-31", "world_city": "Tokyo", "world_tz_offset": 9, "todo_items": ["重构双屏状态", "发布 Release"], "custom_note": "Stay focused.", "stock_symbol": "NVDA +2.4%"},
+        "agent_display": default_agent_display(),
+        "board_display": default_board_display(),
     }
     _render_module(card, 10, 10, W_T - 20, H_T - 20, {"type": widget_type}, ctx)
     return card.convert("RGB").resize((320, 160), Image.Resampling.LANCZOS)
@@ -534,12 +638,12 @@ def _paste_pet_if_targeted(
     if ctx["pet_position"] != target_slot or ctx["pet_engine"] is None:
         return
     snap: DisplaySnapshot = ctx["snapshot"]
-    target_h = max(48, min(int(h * 0.42 * ctx["pet_scale"]), 165))
+    target_h = max(44, min(int(h * 0.40 * ctx["pet_scale"]), 160))
     pet_img = ctx["pet_engine"].get_frame(ctx["pet_id"], status, snap.now_ts, target_h)
     if pet_img is None:
         return
-    px = x + w - pet_img.width - 16
-    py = y + h - pet_img.height - 10
+    px = x + w - pet_img.width - 14
+    py = y + h - pet_img.height - 8
     canvas.alpha_composite(pet_img, (max(x + 4, px), max(y + 4, py)))
 
 
@@ -588,23 +692,30 @@ def _draw_clock_date(
     sec = dt.strftime(":%S")
     date_str = f"{dt.month}月{dt.day}日 · {_WEEKDAYS_ZH[dt.weekday()]}"
 
-    compact = h < 240
-    ix = x + 28
-    f_time = _theme_num_font(theme, 74 if compact else 92)
-    f_sec = _load_font("mono", 24 if compact else 28)
-    f_date = _theme_text_font(theme, date_str, 21 if compact else 24)
+    pad = max(14, min(28, int(min(w, h) * 0.09)))
+    ix = x + pad
+    show_sec = w >= 210
+    avail_time_w = w - pad * 2 - (56 if show_sec else 0)
+    f_time = _fit_font(draw, hm, theme, min(88, int(h * 0.42)), 28, avail_time_w, h * 0.48, prefer_num=True)
+    t_box = draw.textbbox((0, 0), hm, font=f_time)
+    hm_w = t_box[2] - t_box[0]
+    hm_vis_h = t_box[3] - t_box[1]
 
-    top_y = y + (22 if compact else 40)
+    top_y = y + max(12, int((h - hm_vis_h - 46) * 0.34)) - t_box[1]
     draw.text((ix, top_y), hm, font=f_time, fill=hex_to_rgba(theme.ink_primary))
-    hm_w = _text_width(draw, hm, f_time)
-    draw.text((ix + hm_w + 8, top_y + (36 if compact else 48)), sec, font=f_sec, fill=hex_to_rgba(theme.accent_primary))
-    draw.text((ix, top_y + (96 if compact else 118)), date_str, font=f_date, fill=hex_to_rgba(theme.ink_secondary))
+    real_bottom = draw.textbbox((ix, top_y), hm, font=f_time)[3]
+    if show_sec:
+        f_sec = _load_font("mono", max(15, int(hm_vis_h * 0.36)))
+        draw.text((ix + hm_w + 6, real_bottom - int(hm_vis_h * 0.42)), sec, font=f_sec, fill=hex_to_rgba(theme.accent_primary))
 
-    if not compact:
-        f_tiny = _load_font("cjk_reg", 16)
+    f_date = _fit_font(draw, date_str, theme, 23 if h >= 240 else 19, 13, w - pad * 2, 32, prefer_num=False)
+    draw.text((ix, real_bottom + 14), date_str, font=f_date, fill=hex_to_rgba(theme.ink_secondary))
+
+    if h >= 250 and w >= 200:
+        f_tiny = _load_font("cjk_reg", 15)
         dot_col = theme.quota_high if snap.usb_connected else theme.ink_muted
-        draw.ellipse([ix, y + h - 32, ix + 8, y + h - 24], fill=hex_to_rgba(dot_col))
-        draw.text((ix + 15, y + h - 38), "USB" if snap.usb_connected else "HTTP", font=f_tiny, fill=hex_to_rgba(theme.ink_muted))
+        draw.ellipse([ix, y + h - 30, ix + 8, y + h - 22], fill=hex_to_rgba(dot_col))
+        draw.text((ix + 14, y + h - 36), "USB" if snap.usb_connected else "HTTP", font=f_tiny, fill=hex_to_rgba(theme.ink_muted))
 
     st = snap.current_agent.status if snap.current_agent else AgentStatus.IDLE
     _paste_pet_if_targeted(canvas, "clock_br", x, y, w, h, st, ctx)
@@ -624,34 +735,30 @@ def _draw_weather_gps(
     draw = ImageDraw.Draw(canvas)
 
     wx = snap.weather
-    compact = h < 240
-    ix = x + 24
-
-    icon_sz = 66 if compact else 80
+    pad = max(14, min(24, int(min(w, h) * 0.08)))
+    ix = x + pad
+    micro = w < 240
+    icon_sz = 42 if micro else (62 if h < 240 else 78)
+    top_y = y + (18 if h < 240 else 44)
     w_icon = render_weather_icon(wx.icon_key, icon_sz, is_dark=theme.is_dark)
-    canvas.alpha_composite(w_icon, (ix, y + (24 if compact else 54)))
+    canvas.alpha_composite(w_icon, (ix, top_y))
 
     temp_str = f"{round(wx.temp_c)}°" if wx.temp_c is not None else "--°"
-    f_temp = _theme_num_font(theme, 52 if compact else 62)
-    f_cond = _load_font("cjk_bold", 23 if compact else 25)
-    f_meta = _load_font("cjk_reg", 19 if compact else 21)
-
-    tx = ix + icon_sz + 14
-    ty = y + (24 if compact else 56)
-    draw.text((tx, ty), temp_str, font=f_temp, fill=hex_to_rgba(theme.ink_primary))
+    tx = ix + icon_sz + 10
+    f_temp = _fit_font(draw, temp_str, theme, 58 if not micro else 40, 26, max(45, (x + w - pad) - tx - 40), icon_sz, prefer_num=True)
+    draw.text((tx, top_y + 2), temp_str, font=f_temp, fill=hex_to_rgba(theme.ink_primary))
     tw = _text_width(draw, temp_str, f_temp)
-    cond = _truncate_text(draw, wx.condition_zh or "多云", f_cond, (x + w - 20) - (tx + tw + 10))
-    draw.text((tx + tw + 10, ty + (18 if compact else 22)), cond, font=f_cond, fill=hex_to_rgba(theme.ink_secondary))
+    if (x + w - pad) - (tx + tw + 8) >= 34:
+        f_cond = _fit_font(draw, wx.condition_zh or "阴", theme, 23 if not micro else 17, 13, (x + w - pad) - (tx + tw + 8), 32, prefer_num=False)
+        draw.text((tx + tw + 8, top_y + max(6, icon_sz // 3)), wx.condition_zh or "阴", font=f_cond, fill=hex_to_rgba(theme.ink_secondary))
 
-    pin_y = y + (h - 52 if compact else 184)
-    pin = render_gps_pin_icon(20, theme.accent_primary if wx.location_source == "gps" else theme.ink_muted)
-    canvas.alpha_composite(pin, (ix + 4, pin_y + 3))
-
-    range_part = ""
-    if wx.temp_min_c is not None and wx.temp_max_c is not None:
-        range_part = f"  {round(wx.temp_min_c)}° / {round(wx.temp_max_c)}°"
-    city_line = _truncate_text(draw, f"{wx.city}{range_part}", f_meta, w - 64)
-    draw.text((ix + 30, pin_y), city_line, font=f_meta, fill=hex_to_rgba(theme.ink_secondary))
+    pin_y = y + h - pad - 24
+    pin = render_gps_pin_icon(18, theme.accent_primary if wx.location_source == "gps" else theme.ink_muted)
+    canvas.alpha_composite(pin, (ix + 2, pin_y + 2))
+    range_part = f" {round(wx.temp_min_c)}°/{round(wx.temp_max_c)}°" if (not micro and wx.temp_min_c is not None and wx.temp_max_c is not None) else ""
+    f_meta = _load_font("cjk_reg", 16 if micro else 19)
+    city_line = _truncate_text(draw, f"{wx.city}{range_part}", f_meta, w - pad * 2 - 26)
+    draw.text((ix + 24, pin_y), city_line, font=f_meta, fill=hex_to_rgba(theme.ink_secondary))
 
 
 def _draw_agent_stage(
@@ -665,21 +772,24 @@ def _draw_agent_stage(
     ctx: dict[str, Any],
 ) -> None:
     agents = snap.agents
+    ag_cfg: dict[str, Any] = ctx["agent_display"]
+    layout_mode = str(ag_cfg.get("layout_mode") or "auto")
 
     if not agents:
         st = theme.status_style(AgentStatus.IDLE)
         _composite_frosted_panel(canvas, ctx["blurred"], x, y, w, h, theme, ctx["frost_opacity"], is_hero=True)
         draw = ImageDraw.Draw(canvas)
-        f_phrase = _theme_num_font(theme, 66)
-        glyph = render_status_glyph(AgentStatus.IDLE, 50, st.accent)
-        canvas.alpha_composite(glyph, (x + 36, y + (h - 50) // 2))
-        draw.text((x + 102, y + (h - 74) // 2), "all quiet.", font=f_phrase, fill=hex_to_rgba(st.accent))
+        f_phrase = _fit_font(draw, "all quiet.", theme, 66, 28, w - 120, 80, prefer_num=True)
+        glyph = render_status_glyph(AgentStatus.IDLE, 48, st.accent)
+        canvas.alpha_composite(glyph, (x + 32, y + (h - 48) // 2))
+        draw.text((x + 94, y + (h - 70) // 2), "all quiet.", font=f_phrase, fill=hex_to_rgba(st.accent))
         _paste_pet_if_targeted(canvas, "agent_br", x, y, w, h, AgentStatus.IDLE, ctx)
         return
 
-    if len(agents) == 1:
-        _draw_single_agent_card(canvas, x, y, w, h, agents[0], snap, theme, ctx)
-        _paste_pet_if_targeted(canvas, "agent_br", x, y, w, h, agents[0].status, ctx)
+    if len(agents) == 1 or layout_mode == "single" or w < 460:
+        ag = snap.current_agent or agents[0]
+        _draw_single_agent_card(canvas, x, y, w, h, ag, snap, theme, ctx)
+        _paste_pet_if_targeted(canvas, "agent_br", x, y, w, h, ag.status, ctx)
         return
 
     n = len(agents)
@@ -727,6 +837,84 @@ def _draw_agent_stage(
     _paste_pet_if_targeted(canvas, "agent_br", x + half_w + split_gap, y, w - half_w - split_gap, pane_h, right_ag.status, ctx)
 
 
+def _resolve_agent_header_lines(agent: AgentState, ag_cfg: dict[str, Any]) -> tuple[str, str]:
+    """Return (primary_headline, secondary_subline) honoring primary_header & toggle switches."""
+    proj = agent.workspace if ag_cfg.get("show_project_name", True) else ""
+    chat = agent.task_title if ag_cfg.get("show_chat_title", True) else ""
+    ag_name = agent.display_name if ag_cfg.get("show_agent_name", True) else ""
+    pref = str(ag_cfg.get("primary_header") or "project")
+
+    if pref == "chat":
+        order = [chat, proj, ag_name]
+    elif pref == "agent":
+        order = [ag_name, proj, chat]
+    else:
+        order = [proj, ag_name, chat]
+
+    non_empty = [s for s in order if s]
+    primary = non_empty[0] if non_empty else agent.display_name
+    sec_parts = [s for s in non_empty[1:] if s != primary]
+    if ag_cfg.get("show_step") and (agent.current_step_label or agent.step_count):
+        sec_parts.append(agent.current_step_label or f"Step {agent.step_count}")
+    if ag_cfg.get("show_elapsed", True) and agent.elapsed_s > 0:
+        sec_parts.append(format_elapsed(agent.elapsed_s))
+    return primary, " · ".join(sec_parts)
+
+
+def _draw_structured_digest(
+    draw: ImageDraw.ImageDraw,
+    ix: int,
+    cy: int,
+    max_w: float,
+    bottom_limit: int,
+    agent: AgentState,
+    snap: DisplaySnapshot,
+    theme: DesignTheme,
+    ag_cfg: dict[str, Any],
+    compact: bool = False,
+) -> None:
+    """Render clean structured Task + Action/Status digest chips."""
+    st = theme.status_style(agent.status)
+    show_chat = ag_cfg.get("show_chat_title", True)
+    show_prompt = ag_cfg.get("show_prompt", True)
+
+    f_tag = _load_font("cjk_bold", 14 if compact else 16)
+    f_task = _theme_text_font(theme, agent.task_title or "", 19 if compact else 23)
+    f_act = _load_font("cjk_reg", 18 if compact else 22)
+
+    if show_chat and agent.task_title and cy + 32 <= bottom_limit:
+        tag_txt = "任务"
+        tw = _text_width(draw, tag_txt, f_tag) + 14
+        draw.rounded_rectangle([ix, cy + 3, int(ix + tw), cy + (26 if compact else 29)], radius=6, fill=hex_to_rgba(theme.card_elevated))
+        draw.text((ix + 7, cy + (4 if compact else 5)), tag_txt, font=f_tag, fill=hex_to_rgba(theme.ink_secondary))
+        tx = int(ix + tw + 10)
+        task_clean = _truncate_text(draw, format_clean_digest(agent.task_title, 72), f_task, max(60, max_w - tw - 10))
+        draw.text((tx, cy), task_clean, font=f_task, fill=hex_to_rgba(theme.ink_primary))
+        cy += 34 if compact else 40
+
+    if show_prompt and agent.important_prompt and cy + 28 <= bottom_limit:
+        act_label = {
+            AgentStatus.NEEDS_APPROVAL: "审批",
+            AgentStatus.NEEDS_INPUT: "提问",
+            AgentStatus.ERROR: "报错",
+            AgentStatus.DONE: "结果",
+            AgentStatus.STALE: "停滞",
+        }.get(agent.status, "动作")
+        aw = _text_width(draw, act_label, f_tag) + 14
+        draw.rounded_rectangle([ix, cy + 3, int(ix + aw), cy + (26 if compact else 29)], radius=6, fill=hex_to_rgba(st.pill_bg))
+        draw.text((ix + 7, cy + (4 if compact else 5)), act_label, font=f_tag, fill=hex_to_rgba(st.pill_fg))
+
+        digest = format_clean_digest(agent.important_prompt, 110)
+        first_line_w = max(60, max_w - aw - 10)
+        wrapped = _wrap_lines(draw, digest, f_act, first_line_w)
+        if wrapped:
+            draw.text((int(ix + aw + 10), cy), wrapped[0], font=f_act, fill=hex_to_rgba(st.prompt_fg))
+            cy += 28 if compact else 34
+            if len(wrapped) > 1 and cy + 26 <= bottom_limit:
+                line2 = _truncate_text(draw, " ".join(wrapped[1:]), f_act, max_w)
+                draw.text((ix, cy), line2, font=f_act, fill=hex_to_rgba(st.prompt_fg))
+
+
 def _draw_single_agent_card(
     canvas: Image.Image,
     x: int,
@@ -738,6 +926,7 @@ def _draw_single_agent_card(
     theme: DesignTheme,
     ctx: dict[str, Any],
 ) -> None:
+    ag_cfg: dict[str, Any] = ctx["agent_display"]
     st = theme.status_style(agent.status)
     spec = resolve_agent_spec(agent.provider)
     tint = st.card_wash if agent.status.is_urgent else None
@@ -752,71 +941,60 @@ def _draw_single_agent_card(
         bar_col = st.accent if agent.status.is_urgent else spec.brand_color
         draw.rounded_rectangle([x + 28, y + 7, x + w - 28, y + 11], radius=2, fill=hex_to_rgba(bar_col))
 
-    ix = x + 32
-    right_edge = x + w - 32
-    compact = w < 480 or h < 230
+    compact = w < 480 or h < 240
+    ix = x + (20 if compact else 32)
+    right_edge = x + w - (20 if compact else 32)
+    cy = y + (16 if compact else 26)
 
-    badge_sz = 44 if compact else 58
-    badge = render_agent_icon(agent.provider, badge_sz, is_dark_surface=theme.is_dark)
-    canvas.alpha_composite(badge, (ix, y + (18 if compact else 26)))
+    # Header identity row
+    primary_txt, sub_txt = _resolve_agent_header_lines(agent, ag_cfg)
+    has_icon = bool(ag_cfg.get("show_brand_icon", True))
+    badge_sz = (40 if compact else 56) if has_icon else 0
+    if has_icon:
+        badge = render_agent_icon(agent.provider, badge_sz, is_dark_surface=theme.is_dark)
+        canvas.alpha_composite(badge, (ix, cy))
 
-    f_name = _load_font("cjk_bold", 22 if compact else 30)
-    f_proj = _load_font("cjk_bold", 16 if compact else 20)
-    f_elapsed = _load_font("mono", 16 if compact else 22)
+    tx = ix + (badge_sz + 14 if has_icon else 0)
+    f_head = _fit_font(draw, primary_txt, theme, 22 if compact else 30, 16, max(80, right_edge - tx - 10), 40, prefer_num=False)
+    draw.text((tx, cy - 2), primary_txt, font=f_head, fill=hex_to_rgba(theme.ink_primary))
 
-    proj_title = agent.workspace or agent.task_title or agent.display_name
-    nx = ix + badge_sz + 14
-    draw.text((nx, y + (16 if compact else 22)), agent.display_name, font=f_name, fill=hex_to_rgba(theme.ink_primary))
+    if sub_txt and not compact:
+        f_sub = _load_font("cjk_reg", 18)
+        sub_fit = _truncate_text(draw, sub_txt, f_sub, max(80, right_edge - tx - 10))
+        draw.text((tx, cy + 36), sub_fit, font=f_sub, fill=hex_to_rgba(theme.ink_muted))
+    cy += (badge_sz + 14) if (has_icon or not compact) else 38
 
-    if not compact:
-        proj_txt = _truncate_text(draw, proj_title, f_proj, w - 300)
-        pw = _text_width(draw, proj_txt, f_proj)
-        pill_bg = blend_hex(spec.brand_color, theme.card, 0.14)
-        pill_fg = spec.brand_color if theme.is_dark else blend_hex(spec.brand_color, "#111827", 0.72)
-        draw.rounded_rectangle([nx, y + 62, int(nx + pw + 20), y + 92], radius=min(12, theme.radius), fill=hex_to_rgba(pill_bg))
-        draw.text((nx + 10, y + 65), proj_txt, font=f_proj, fill=hex_to_rgba(pill_fg))
+    # Status hero row
+    show_phrase = bool(ag_cfg.get("show_status_phrase", True))
+    show_badge = bool(ag_cfg.get("show_status_badge", True))
+    if show_phrase or show_badge:
+        phase = (snap.now_ts * 2.2) % (2 * math.pi)
+        g_sz = 32 if compact else 50
+        glyph = render_status_glyph(agent.status, g_sz, st.accent, phase_rad=phase)
+        canvas.alpha_composite(glyph, (ix, cy + 6))
+        sx = ix + g_sz + 12
 
-    elapsed_txt = format_elapsed(agent.elapsed_s) if agent.elapsed_s > 0 else "just now"
-    ew = _text_width(draw, elapsed_txt, f_elapsed)
-    draw.text((right_edge - ew, y + (22 if compact else 36)), elapsed_txt, font=f_elapsed, fill=hex_to_rgba(theme.ink_secondary))
+        if show_phrase:
+            phrase = agent.status.glance_phrase
+            f_phr = _fit_font(draw, phrase, theme, 36 if compact else 58, 22, max(60, right_edge - sx - (95 if show_badge else 10)), 68, prefer_num=True)
+            draw.text((sx, cy - 2), phrase, font=f_phr, fill=hex_to_rgba(st.accent))
+            sx += int(_text_width(draw, phrase, f_phr)) + 16
 
-    hero_y = y + (78 if compact else 112)
-    phase = (snap.now_ts * 2.2) % (2 * math.pi)
-    g_sz = 36 if compact else 54
-    glyph = render_status_glyph(agent.status, g_sz, st.accent, phase_rad=phase)
-    canvas.alpha_composite(glyph, (ix, hero_y + 8))
-
-    f_phrase = _theme_num_font(theme, 38 if compact else 60)
-    phrase = agent.status.glance_phrase
-    draw.text((ix + g_sz + 14, hero_y - 2), phrase, font=f_phrase, fill=hex_to_rgba(st.accent))
-    phr_w = _text_width(draw, phrase, f_phrase)
-
-    f_zh = _load_font("cjk_bold", 18 if compact else 24)
-    zh_txt = agent.status.zh_label
-    zw = _text_width(draw, zh_txt, f_zh)
-    px0 = int(ix + g_sz + 14 + phr_w + 18)
-    if px0 + zw + 28 <= right_edge:
-        draw.rounded_rectangle([px0, hero_y + (8 if compact else 14), int(px0 + zw + 28), hero_y + (40 if compact else 58)], radius=min(22, theme.radius), fill=hex_to_rgba(st.pill_bg))
-        draw.text((px0 + 14, hero_y + (12 if compact else 20)), zh_txt, font=f_zh, fill=hex_to_rgba(st.pill_fg))
+        if show_badge:
+            f_zh = _load_font("cjk_bold", 16 if compact else 23)
+            zh_txt = agent.status.zh_label
+            zw = _text_width(draw, zh_txt, f_zh)
+            if sx + zw + 26 <= right_edge:
+                bh = 30 if compact else 42
+                draw.rounded_rectangle([sx, cy + 10, int(sx + zw + 26), cy + 10 + bh], radius=min(20, theme.radius), fill=hex_to_rgba(st.pill_bg))
+                draw.text((sx + 13, cy + (13 if compact else 15)), zh_txt, font=f_zh, fill=hex_to_rgba(st.pill_fg))
+        cy += 52 if compact else 82
 
     if compact:
         return
 
-    pet_reserve = 138 if ctx["pet_position"] == "agent_br" else 0
-    max_text_w = w - 64 - pet_reserve
-    f_task = _theme_text_font(theme, agent.task_title or proj_title, 25)
-    f_prompt = _load_font("cjk_reg", 23)
-    task_txt = _truncate_text(draw, agent.task_title or proj_title, f_task, max_text_w)
-    draw.text((ix, y + 198), task_txt, font=f_task, fill=hex_to_rgba(theme.ink_primary))
-
-    wrapped = _wrap_lines(draw, agent.important_prompt or "", f_prompt, max_text_w)
-    if len(wrapped) > 2:
-        pages = [wrapped[i : i + 2] for i in range(0, len(wrapped), 2)]
-        shown = pages[int(snap.now_ts // 5) % len(pages)]
-    else:
-        shown = wrapped[:2]
-    for idx_l, ln in enumerate(shown):
-        draw.text((ix, y + 242 + idx_l * 35), ln, font=f_prompt, fill=hex_to_rgba(st.prompt_fg))
+    pet_reserve = 136 if ctx["pet_position"] == "agent_br" else 0
+    _draw_structured_digest(draw, ix, cy + 4, w - 64 - pet_reserve, y + h - 18, agent, snap, theme, ag_cfg, compact=False)
 
 
 def _draw_split_agent_pane(
@@ -832,6 +1010,7 @@ def _draw_split_agent_pane(
     reserve_pet: bool = False,
     is_hero: bool = False,
 ) -> None:
+    ag_cfg: dict[str, Any] = ctx["agent_display"]
     st = theme.status_style(agent.status)
     spec = resolve_agent_spec(agent.provider)
     tint = st.card_wash if agent.status.is_urgent else None
@@ -845,52 +1024,53 @@ def _draw_split_agent_pane(
     if theme.chrome_style not in ("google_4bar", "figma_handles", "claude_spine"):
         draw.rounded_rectangle([x + 20, y + 6, x + w - 20, y + 10], radius=2, fill=hex_to_rgba(st.accent if agent.status.is_urgent else spec.brand_color))
 
-    ix = x + 22
-    right_edge = x + w - 22
-    badge = render_agent_icon(agent.provider, 48, is_dark_surface=theme.is_dark)
-    canvas.alpha_composite(badge, (ix, y + 22))
+    ix = x + 20
+    right_edge = x + w - 20
+    cy = y + 20
 
-    proj_name = agent.workspace or agent.task_title or agent.display_name
-    f_proj = _theme_text_font(theme, proj_name, 24)
-    f_sub = _load_font("cjk_reg", 17)
-    proj_txt = _truncate_text(draw, proj_name, f_proj, w - 98)
-    draw.text((ix + 60, y + 20), proj_txt, font=f_proj, fill=hex_to_rgba(theme.ink_primary))
+    primary_txt, sub_txt = _resolve_agent_header_lines(agent, ag_cfg)
+    has_icon = bool(ag_cfg.get("show_brand_icon", True))
+    badge_sz = 46 if has_icon else 0
+    if has_icon:
+        badge = render_agent_icon(agent.provider, badge_sz, is_dark_surface=theme.is_dark)
+        canvas.alpha_composite(badge, (ix, cy))
 
-    elapsed_txt = format_elapsed(agent.elapsed_s) if agent.elapsed_s > 0 else "just now"
-    sub_txt = _truncate_text(draw, f"{agent.display_name} · {elapsed_txt}", f_sub, w - 98)
-    draw.text((ix + 60, y + 52), sub_txt, font=f_sub, fill=hex_to_rgba(theme.ink_muted))
+    tx = ix + (badge_sz + 12 if has_icon else 0)
+    f_proj = _fit_font(draw, primary_txt, theme, 24, 16, max(70, right_edge - tx), 34, prefer_num=False)
+    draw.text((tx, cy - 2), _truncate_text(draw, primary_txt, f_proj, right_edge - tx), font=f_proj, fill=hex_to_rgba(theme.ink_primary))
 
-    hero_y = y + 96
-    phase = (snap.now_ts * 2.2) % (2 * math.pi)
-    narrow = w < 440
-    glyph = render_status_glyph(agent.status, 34 if narrow else 38, st.accent, phase_rad=phase)
-    canvas.alpha_composite(glyph, (ix, hero_y + 8))
+    if sub_txt:
+        f_sub = _load_font("cjk_reg", 16)
+        draw.text((tx, cy + 30), _truncate_text(draw, sub_txt, f_sub, right_edge - tx), font=f_sub, fill=hex_to_rgba(theme.ink_muted))
+    cy += 68
 
-    f_phrase = _theme_num_font(theme, 34 if narrow else 40)
-    phrase = agent.status.glance_phrase
-    gx_off = 42 if narrow else 48
-    draw.text((ix + gx_off, hero_y + (2 if narrow else 0)), phrase, font=f_phrase, fill=hex_to_rgba(st.accent))
-    phr_w = _text_width(draw, phrase, f_phrase)
+    show_phrase = bool(ag_cfg.get("show_status_phrase", True))
+    show_badge = bool(ag_cfg.get("show_status_badge", True))
+    if show_phrase or show_badge:
+        phase = (snap.now_ts * 2.2) % (2 * math.pi)
+        narrow = w < 440
+        g_sz = 34 if narrow else 38
+        glyph = render_status_glyph(agent.status, g_sz, st.accent, phase_rad=phase)
+        canvas.alpha_composite(glyph, (ix, cy + 6))
+        sx = ix + g_sz + 10
 
-    f_zh = _load_font("cjk_bold", 17 if narrow else 19)
-    zh_txt = agent.status.zh_label
-    zw = _text_width(draw, zh_txt, f_zh)
-    px0 = int(ix + gx_off + phr_w + 12)
-    if px0 + zw + 22 <= right_edge:
-        draw.rounded_rectangle([px0, hero_y + 10, int(px0 + zw + 22), hero_y + 42], radius=min(16, theme.radius), fill=hex_to_rgba(st.pill_bg))
-        draw.text((px0 + 11, hero_y + 13), zh_txt, font=f_zh, fill=hex_to_rgba(st.pill_fg))
+        if show_phrase:
+            phrase = agent.status.glance_phrase
+            f_phrase = _fit_font(draw, phrase, theme, 34 if narrow else 40, 22, max(60, right_edge - sx - (82 if show_badge else 8)), 50, prefer_num=True)
+            draw.text((sx, cy), phrase, font=f_phrase, fill=hex_to_rgba(st.accent))
+            sx += int(_text_width(draw, phrase, f_phrase)) + 12
 
-    f_task = _load_font("cjk_bold", 20 if narrow else 21)
-    f_prompt = _load_font("cjk_reg", 18 if narrow else 19)
-    max_tw = w - 44 - (98 if reserve_pet else 0)
-    t_line = _truncate_text(draw, agent.task_title or proj_name, f_task, max_tw)
-    draw.text((ix, y + 166), t_line, font=f_task, fill=hex_to_rgba(theme.ink_primary))
+        if show_badge:
+            f_zh = _load_font("cjk_bold", 17 if narrow else 19)
+            zh_txt = agent.status.zh_label
+            zw = _text_width(draw, zh_txt, f_zh)
+            if sx + zw + 22 <= right_edge:
+                draw.rounded_rectangle([sx, cy + 8, int(sx + zw + 22), cy + 40], radius=min(16, theme.radius), fill=hex_to_rgba(st.pill_bg))
+                draw.text((sx + 11, cy + 11), zh_txt, font=f_zh, fill=hex_to_rgba(st.pill_fg))
+        cy += 64
 
-    wrapped = _wrap_lines(draw, agent.important_prompt or "", f_prompt, max_tw)
-    for idx_l, ln in enumerate(wrapped[:2]):
-        if idx_l == 1 and len(wrapped) > 2:
-            ln = _truncate_text(draw, ln + "…", f_prompt, max_tw)
-        draw.text((ix, y + 204 + idx_l * 30), ln, font=f_prompt, fill=hex_to_rgba(st.prompt_fg))
+    max_tw = w - 40 - (98 if reserve_pet else 0)
+    _draw_structured_digest(draw, ix, cy, max_tw, y + h - 16, agent, snap, theme, ag_cfg, compact=True)
 
 
 def _draw_agent_board(
@@ -903,24 +1083,25 @@ def _draw_agent_board(
     theme: DesignTheme,
     ctx: dict[str, Any],
 ) -> None:
+    bd_cfg: dict[str, Any] = ctx["board_display"]
     _composite_frosted_panel(canvas, ctx["blurred"], x, y, w, h, theme, ctx["frost_opacity"])
     draw = ImageDraw.Draw(canvas)
 
-    ix = x + 24
-    right_edge = x + w - 24
+    pad = max(14, min(24, int(min(w, h) * 0.08)))
+    ix = x + pad
+    right_edge = x + w - pad
     inner_w = right_edge - ix
 
-    # Apple theme signature traffic-light dots on Board header
     title_x = ix
     if theme.chrome_style == "macos_dots":
         for di, dc in enumerate(("#FF5F57", "#FEBC2E", "#28C840")):
-            dx = ix + di * 18
-            draw.ellipse([dx, y + 28, dx + 11, y + 39], fill=hex_to_rgba(dc))
-        title_x = ix + 62
+            dx = ix + di * 16
+            draw.ellipse([dx, y + 24, dx + 10, y + 34], fill=hex_to_rgba(dc))
+        title_x = ix + 56
 
-    f_hdr = _load_font("cjk_bold", 22)
-    f_pill = _load_font("cjk_bold", 17)
-    draw.text((title_x, y + 22), "Board", font=f_hdr, fill=hex_to_rgba(theme.ink_primary))
+    f_hdr = _load_font("cjk_bold", 20 if w < 300 else 22)
+    f_pill = _load_font("cjk_bold", 16)
+    draw.text((title_x, y + 18), "Board", font=f_hdr, fill=hex_to_rgba(theme.ink_primary))
 
     agent = snap.current_agent
     if agent is None:
@@ -929,100 +1110,116 @@ def _draw_agent_board(
         _paste_pet_if_targeted(canvas, "board_br", x, y, w, h, AgentStatus.IDLE, ctx)
         return
 
-    spec = resolve_agent_spec(agent.provider)
-    ag_name = _truncate_text(draw, agent.display_name, f_pill, max(80, inner_w - 130))
-    nw = _text_width(draw, ag_name, f_pill)
-    px0 = int(right_edge - nw - 34)
-    p_bg = blend_hex(spec.brand_color, theme.card, 0.15)
-    p_fg = spec.brand_color if theme.is_dark else blend_hex(spec.brand_color, "#111827", 0.72)
-    draw.rounded_rectangle([px0, y + 20, right_edge, y + 50], radius=min(15, theme.radius), fill=hex_to_rgba(p_bg))
-    draw.ellipse([px0 + 11, y + 31, px0 + 19, y + 39], fill=hex_to_rgba(spec.brand_color))
-    draw.text((px0 + 25, y + 24), ag_name, font=f_pill, fill=hex_to_rgba(p_fg))
+    if bd_cfg.get("show_agent_badge", True) and w >= 240:
+        spec = resolve_agent_spec(agent.provider)
+        ag_name = _truncate_text(draw, agent.display_name, f_pill, max(60, inner_w - 110))
+        nw = _text_width(draw, ag_name, f_pill)
+        px0 = int(right_edge - nw - 32)
+        p_bg = blend_hex(spec.brand_color, theme.card, 0.15)
+        p_fg = spec.brand_color if theme.is_dark else blend_hex(spec.brand_color, "#111827", 0.72)
+        draw.rounded_rectangle([px0, y + 18, right_edge, y + 46], radius=min(14, theme.radius), fill=hex_to_rgba(p_bg))
+        draw.ellipse([px0 + 10, y + 28, px0 + 18, y + 36], fill=hex_to_rgba(spec.brand_color))
+        draw.text((px0 + 23, y + 21), ag_name, font=f_pill, fill=hex_to_rgba(p_fg))
 
-    compact = h < 240
-    meta_y = y + 62
-    meta_h = 68 if compact else 82
-    draw.rounded_rectangle(
-        [ix, meta_y, right_edge, meta_y + meta_h],
-        radius=min(15, theme.radius),
-        fill=hex_to_rgba(theme.card_elevated, 220),
-        outline=hex_to_rgba(theme.divider),
-        width=1,
-    )
-    f_lbl = _load_font("cjk_reg", 15 if compact else 16)
-    raw_model = agent.model_name or agent.display_name
-    raw_step = agent.current_step_label or (f"Step {agent.step_count}" if agent.step_count else "运行中")
-    f_val_m = _theme_text_font(theme, raw_model, 17 if compact else 19)
-    f_val_s = _theme_text_font(theme, raw_step, 17 if compact else 19)
-    model_str = _truncate_text(draw, raw_model, f_val_m, inner_w - 105)
-    step_str = _truncate_text(draw, raw_step, f_val_s, inner_w - 105)
+    cy = y + 58
 
-    draw.text((ix + 14, meta_y + 10), "当前模型", font=f_lbl, fill=hex_to_rgba(theme.ink_muted))
-    mw = _text_width(draw, model_str, f_val_m)
-    draw.text((right_edge - 14 - mw, meta_y + 8), model_str, font=f_val_m, fill=hex_to_rgba(theme.ink_primary))
+    # Build visible metadata rows dynamically
+    meta_rows: list[tuple[str, str, str]] = []
+    if bd_cfg.get("show_project", False) and agent.workspace:
+        meta_rows.append(("当前项目", agent.workspace, theme.ink_primary))
+    if bd_cfg.get("show_model", True):
+        meta_rows.append(("当前模型", agent.model_name or agent.display_name, theme.ink_primary))
+    if bd_cfg.get("show_step", True):
+        step_v = agent.current_step_label or (f"Step {agent.step_count}" if agent.step_count else "运行中")
+        meta_rows.append(("工作 Step", step_v, theme.status_style(agent.status).accent))
 
-    draw.text((ix + 14, meta_y + (38 if compact else 46)), "工作 Step", font=f_lbl, fill=hex_to_rgba(theme.ink_muted))
-    sw = _text_width(draw, step_str, f_val_s)
-    draw.text((right_edge - 14 - sw, meta_y + (36 if compact else 44)), step_str, font=f_val_s, fill=hex_to_rgba(theme.status_style(agent.status).accent))
+    if meta_rows and h >= 190:
+        row_h = 32 if h >= 280 else 26
+        meta_h = len(meta_rows) * row_h + 14
+        draw.rounded_rectangle(
+            [ix, cy, right_edge, cy + meta_h],
+            radius=min(14, theme.radius),
+            fill=hex_to_rgba(theme.card_elevated, 220),
+            outline=hex_to_rgba(theme.divider),
+            width=1,
+        )
+        f_lbl = _load_font("cjk_reg", 15 if h >= 280 else 13)
+        for ri, (lbl, val, vcol) in enumerate(meta_rows):
+            ry = cy + 8 + ri * row_h
+            draw.text((ix + 12, ry + 3), lbl, font=f_lbl, fill=hex_to_rgba(theme.ink_muted))
+            f_val = _fit_font(draw, val, theme, 18 if h >= 280 else 15, 12, max(60, inner_w - 96), 24, prefer_num=False)
+            v_fit = _truncate_text(draw, val, f_val, max(60, inner_w - 96))
+            vw = _text_width(draw, v_fit, f_val)
+            draw.text((right_edge - 12 - vw, ry + 1), v_fit, font=f_val, fill=hex_to_rgba(vcol))
+        cy += meta_h + 10
 
-    if compact:
+    if h < 230:
         return
 
     q = agent.quota
-    q_y = meta_y + meta_h + 14
-    q_avail = y + h - 18 - q_y
-    box_h = (q_avail - 10) // 2
+    q_avail = y + h - 16 - cy
+    show_5h = bool(bd_cfg.get("show_quota_5h", True))
+    show_7d = bool(bd_cfg.get("show_quota_7d", True))
+    show_rst = bool(bd_cfg.get("show_reset_time", True))
 
+    blocks = []
     if q.has_limit:
-        f_wl = _load_font("cjk_bold", 18)
-        f_pct = _theme_num_font(theme, 36)
-        f_rst = _load_font("cjk_reg", 16)
+        if show_5h:
+            blocks.append(("limit", "5小时剩余额度", q.five_hour, q.source))
+        if show_7d:
+            blocks.append(("limit", "本周剩余额度", q.weekly, ""))
+    else:
+        if show_5h:
+            blocks.append(("usage", "5小时实测用量", (q.tokens_5h, f"{q.steps_5h} 步"), ""))
+        if show_7d:
+            blocks.append(("usage", "本周7天实测用量", (q.tokens_7d, f"{q.steps_7d} 步"), ""))
 
-        for idx_w, (fb, win) in enumerate((("5小时剩余额度", q.five_hour), ("本周剩余额度", q.weekly))):
-            wy = q_y + idx_w * (box_h + 10)
-            draw.rounded_rectangle(
-                [ix, wy, right_edge, wy + box_h],
-                radius=min(15, theme.radius),
-                fill=hex_to_rgba(theme.card_elevated, 220),
-                outline=hex_to_rgba(theme.divider),
-                width=1,
-            )
+    if not blocks or q_avail < 64:
+        return
+
+    gap = 10
+    box_h = (q_avail - gap * (len(blocks) - 1)) // len(blocks)
+    for idx_b, (kind, lbl, data, src_txt) in enumerate(blocks):
+        wy = cy + idx_b * (box_h + gap)
+        draw.rounded_rectangle(
+            [ix, wy, right_edge, wy + box_h],
+            radius=min(14, theme.radius),
+            fill=hex_to_rgba(theme.card_elevated, 220),
+            outline=hex_to_rgba(theme.divider),
+            width=1,
+        )
+        f_wl = _load_font("cjk_bold", 17 if box_h >= 100 else 15)
+        f_rst = _load_font("cjk_reg", 15)
+
+        if kind == "limit":
+            win = data
             if win is None:
-                draw.text((ix + 14, wy + 16), fb, font=f_wl, fill=hex_to_rgba(theme.ink_secondary))
-                draw.text((ix + 14, wy + 52), "—", font=f_rst, fill=hex_to_rgba(theme.ink_muted))
+                draw.text((ix + 12, wy + 12), lbl, font=f_wl, fill=hex_to_rgba(theme.ink_secondary))
+                draw.text((ix + 12, wy + 44), "—", font=f_rst, fill=hex_to_rgba(theme.ink_muted))
                 continue
             rem = win.resolved_remaining()
             col = _quota_color(rem, theme)
             pct_s = f"{round(rem)}%" if rem is not None else "--%"
-            draw.text((ix + 14, wy + 14), win.label or fb, font=f_wl, fill=hex_to_rgba(theme.ink_secondary))
+            f_pct = _fit_font(draw, pct_s, theme, 36 if box_h >= 105 else 28, 20, 110, 44, prefer_num=True)
+            draw.text((ix + 12, wy + 12), win.label or lbl, font=f_wl, fill=hex_to_rgba(theme.ink_secondary))
             pw = _text_width(draw, pct_s, f_pct)
-            draw.text((right_edge - 14 - pw, wy + 6), pct_s, font=f_pct, fill=hex_to_rgba(col))
-            _draw_progress_bar(draw, ix + 14, wy + 58, inner_w - 28, 11, rem, hex_to_rgba(theme.track_bg), hex_to_rgba(col), bar_style=theme.bar_style)
-            rst = _truncate_text(draw, win.resolved_reset_text(snap.now_ts), f_rst, inner_w - 105)
-            draw.text((ix + 14, wy + 82), rst, font=f_rst, fill=hex_to_rgba(theme.ink_muted))
-            if idx_w == 0 and q.source:
-                srw = _text_width(draw, q.source, f_rst)
-                draw.text((right_edge - 14 - srw, wy + 82), q.source, font=f_rst, fill=hex_to_rgba(theme.ink_muted))
-    else:
-        f_wl = _load_font("cjk_bold", 18)
-        f_big = _theme_num_font(theme, 32)
-        f_sub = _load_font("cjk_reg", 16)
-        cards = [
-            ("5小时实测用量", format_tokens(q.tokens_5h) if q.tokens_5h else "0", f"{q.steps_5h} 步"),
-            ("本周7天实测用量", format_tokens(q.tokens_7d) if q.tokens_7d else "0", f"{q.steps_7d} 步"),
-        ]
-        for idx_w, (lbl, val_txt, sub_txt) in enumerate(cards):
-            wy = q_y + idx_w * (box_h + 10)
-            draw.rounded_rectangle(
-                [ix, wy, right_edge, wy + box_h],
-                radius=min(15, theme.radius),
-                fill=hex_to_rgba(theme.card_elevated, 220),
-                outline=hex_to_rgba(theme.divider),
-                width=1,
-            )
-            draw.text((ix + 14, wy + 14), lbl, font=f_wl, fill=hex_to_rgba(theme.ink_secondary))
-            draw.text((ix + 14, wy + 44), f"{val_txt} tok" if val_txt != "0" else "—", font=f_big, fill=hex_to_rgba(theme.accent_primary))
-            draw.text((ix + 14, wy + 88), sub_txt, font=f_sub, fill=hex_to_rgba(theme.ink_muted))
+            draw.text((right_edge - 12 - pw, wy + 6), pct_s, font=f_pct, fill=hex_to_rgba(col))
+            bar_y = wy + min(56, int(box_h * 0.52))
+            _draw_progress_bar(draw, ix + 12, bar_y, inner_w - 24, 10, rem, hex_to_rgba(theme.track_bg), hex_to_rgba(col), bar_style=theme.bar_style)
+            if show_rst and box_h >= 92:
+                rst = _truncate_text(draw, win.resolved_reset_text(snap.now_ts), f_rst, inner_w - 90)
+                draw.text((ix + 12, bar_y + 20), rst, font=f_rst, fill=hex_to_rgba(theme.ink_muted))
+                if src_txt:
+                    srw = _text_width(draw, src_txt, f_rst)
+                    draw.text((right_edge - 12 - srw, bar_y + 20), src_txt, font=f_rst, fill=hex_to_rgba(theme.ink_muted))
+        else:
+            tok_val, steps_lbl = data
+            val_txt = f"{format_tokens(tok_val)} tok" if tok_val else "—"
+            draw.text((ix + 12, wy + 12), lbl, font=f_wl, fill=hex_to_rgba(theme.ink_secondary))
+            f_big = _fit_font(draw, val_txt, theme, 32 if box_h >= 105 else 24, 18, inner_w - 24, 42, prefer_num=True)
+            draw.text((ix + 12, wy + max(36, int(box_h * 0.36))), val_txt, font=f_big, fill=hex_to_rgba(theme.accent_primary))
+            if show_rst and box_h >= 92:
+                draw.text((ix + 12, wy + box_h - 28), steps_lbl, font=f_rst, fill=hex_to_rgba(theme.ink_muted))
 
     _paste_pet_if_targeted(canvas, "board_br", x, y, w, h, agent.status, ctx)
 
@@ -1044,17 +1241,17 @@ def _draw_pet_companion(
     pe: Optional[PetEngine] = ctx["pet_engine"]
     if pe is not None:
         pet = pe.load_pet(ctx["pet_id"])
-        target_h = max(64, int(min(w, h) * 0.68 * ctx["pet_scale"]))
+        target_h = max(48, int(min(w, h) * 0.66 * ctx["pet_scale"]))
         im = pe.get_frame(ctx["pet_id"], st, snap.now_ts, target_h)
         if im is not None:
             px = x + (w - im.width) // 2
-            py = y + (h - im.height) // 2 - 10
-            canvas.alpha_composite(im, (px, max(y + 12, py)))
-        if pet:
-            f_nm = _load_font("cjk_bold", 17)
-            nm = _truncate_text(draw, pet.display_name, f_nm, w - 32)
+            py = y + (h - im.height) // 2 - 8
+            canvas.alpha_composite(im, (px, max(y + 8, py)))
+        if pet and h >= 170:
+            f_nm = _load_font("cjk_bold", 16)
+            nm = _truncate_text(draw, pet.display_name, f_nm, w - 24)
             nw = _text_width(draw, nm, f_nm)
-            draw.text((x + (w - nw) / 2, y + h - 34), nm, font=f_nm, fill=hex_to_rgba(theme.ink_secondary))
+            draw.text((x + (w - nw) / 2, y + h - 30), nm, font=f_nm, fill=hex_to_rgba(theme.ink_secondary))
 
 
 def _draw_info_widget(
@@ -1069,85 +1266,150 @@ def _draw_info_widget(
     theme: DesignTheme,
     ctx: dict[str, Any],
 ) -> None:
+    """Geometry-aware parameter & info-stream widget supporting custom icons & bar/ring/sparkline/minimal styles."""
     _composite_frosted_panel(canvas, ctx["blurred"], x, y, w, h, theme, ctx["frost_opacity"])
     draw = ImageDraw.Draw(canvas)
     tel: dict[str, Any] = ctx["telemetry"]
     prefs: dict[str, Any] = ctx["widget_prefs"]
-    ix = x + 22
-    rx = x + w - 22
+
+    pad = max(12, min(22, int(min(w, h) * 0.08)))
+    ix = x + pad
+    rx = x + w - pad
     bw = rx - ix
-    compact = h < 230
+    micro = w < 250 or h < 220
 
-    f_title = _load_font("cjk_bold", 18)
-    f_big = _theme_num_font(theme, 42 if compact else 50)
-    f_sub = _load_font("cjk_reg", 17)
+    icon_key = str(mod.get("icon") or DEFAULT_WIDGET_ICONS.get(mtype, "sparkle"))
+    style = str(mod.get("style") or "bar")
+    custom_lbl = str(mod.get("label") or "").strip()
 
-    def header(title: str, tag: str = "") -> None:
-        draw.text((ix, y + 16), title, font=f_title, fill=hex_to_rgba(theme.ink_secondary))
-        if tag:
-            tw = _text_width(draw, tag, f_sub)
-            draw.text((rx - tw, y + 17), tag, font=f_sub, fill=hex_to_rgba(theme.ink_muted))
+    def draw_hdr(default_title: str, tag: str = "", accent: Optional[str] = None) -> int:
+        title = custom_lbl or default_title
+        ic_sz = (18 if micro else 22) if icon_key != "none" else 0
+        if ic_sz > 0:
+            ic_img = render_widget_icon(icon_key, ic_sz, accent or theme.accent_primary)
+            canvas.alpha_composite(ic_img, (ix, y + pad))
+        tx = ix + (ic_sz + 7 if ic_sz > 0 else 0)
+        f_title = _fit_font(draw, title, theme, 16 if micro else 18, 12, max(40, rx - tx - (45 if tag and not micro else 0)), 24, prefer_num=False)
+        draw.text((tx, y + pad - 1), title, font=f_title, fill=hex_to_rgba(theme.ink_secondary))
+        if tag and not micro:
+            f_tag = _load_font("cjk_reg", 15)
+            tw = _text_width(draw, tag, f_tag)
+            if tx + _text_width(draw, title, f_title) + tw + 10 < rx:
+                draw.text((rx - tw, y + pad + 1), tag, font=f_tag, fill=hex_to_rgba(theme.ink_muted))
+        return y + pad + (28 if micro else 34)
 
-    val_y = y + (50 if compact else 68)
+    def render_metric_widget(
+        title: str,
+        val_text: str,
+        pct: Optional[float],
+        col_hex: str,
+        tag: str = "",
+        sub_text: str = "",
+        history: Optional[list[float]] = None,
+    ) -> None:
+        top_cy = draw_hdr(title, tag, col_hex)
+        rem_h = (y + h - pad) - top_cy
+
+        if style == "ring" and pct is not None:
+            rad = max(24, min(int(rem_h * 0.44), int(bw * 0.36), 62))
+            ring_cx = x + w // 2
+            ring_cy = top_cy + rem_h // 2 - (8 if sub_text and rem_h > 110 else 0)
+            _draw_ring_gauge(
+                canvas,
+                ring_cx,
+                ring_cy,
+                rad,
+                pct,
+                hex_to_rgba(theme.track_bg),
+                hex_to_rgba(col_hex),
+                val_text,
+                hex_to_rgba(col_hex),
+                theme,
+            )
+            if sub_text and rem_h > 110:
+                f_s = _load_font("cjk_reg", 14)
+                st_fit = _truncate_text(draw, sub_text, f_s, bw)
+                sw = _text_width(draw, st_fit, f_s)
+                draw.text((x + (w - sw) / 2, y + h - pad - 18), st_fit, font=f_s, fill=hex_to_rgba(theme.ink_muted))
+            return
+
+        if style == "sparkline":
+            f_val = _fit_font(draw, val_text, theme, 36 if micro else 46, 20, bw, max(28, int(rem_h * 0.45)), prefer_num=True)
+            draw.text((ix, top_cy), val_text, font=f_val, fill=hex_to_rgba(col_hex))
+            sp_y = top_cy + int(_text_height(draw, val_text, f_val)) + 10
+            sp_h = max(24, (y + h - pad) - sp_y)
+            pts = history or [20, 26, 23, 34, 29, 38, float(pct or 32)]
+            _draw_sparkline(draw, ix, sp_y, bw, sp_h, pts, hex_to_rgba(col_hex, 240), hex_to_rgba(col_hex, 45))
+            return
+
+        if style == "minimal":
+            f_val = _fit_font(draw, val_text, theme, 48 if micro else 58, 22, bw, rem_h * 0.72, prefer_num=True)
+            vh = _text_height(draw, val_text, f_val)
+            draw.text((ix, top_cy + max(0, (rem_h - vh) // 2 - 4)), val_text, font=f_val, fill=hex_to_rgba(col_hex))
+            return
+
+        # Default "bar"
+        f_val = _fit_font(draw, val_text, theme, 42 if micro else 52, 22, bw, max(30, int(rem_h * 0.56)), prefer_num=True)
+        draw.text((ix, top_cy + 2), val_text, font=f_val, fill=hex_to_rgba(col_hex))
+        if pct is not None:
+            _draw_progress_bar(draw, ix, y + h - pad - 14, bw, 10, pct, hex_to_rgba(theme.track_bg), hex_to_rgba(col_hex), bar_style=theme.bar_style)
+        elif sub_text:
+            f_s = _load_font("cjk_reg", 15)
+            draw.text((ix, y + h - pad - 20), _truncate_text(draw, sub_text, f_s, bw), font=f_s, fill=hex_to_rgba(theme.ink_muted))
 
     if mtype == "cpu_monitor":
         pct = float(tel.get("cpu_pct") or 0.0)
-        header("CPU", f"{tel.get('cpu_freq_ghz', 0)} GHz")
-        draw.text((ix, val_y), f"{pct:.0f}%", font=f_big, fill=hex_to_rgba(theme.accent_primary))
-        _draw_progress_bar(draw, ix, y + h - 34, bw, 11, pct, hex_to_rgba(theme.track_bg), hex_to_rgba(theme.accent_primary), bar_style=theme.bar_style)
+        render_metric_widget("CPU", f"{pct:.0f}%", pct, theme.accent_primary, f"{tel.get('cpu_freq_ghz', 0)}G", history=tel.get("cpu_history"))
     elif mtype == "memory_monitor":
         pct = float(tel.get("mem_pct") or 0.0)
-        header("内存", f"{tel.get('mem_used_gb', 0)}/{tel.get('mem_total_gb', 0)}G")
-        draw.text((ix, val_y), f"{pct:.0f}%", font=f_big, fill=hex_to_rgba(theme.quota_high if pct < 75 else theme.quota_mid))
-        _draw_progress_bar(draw, ix, y + h - 34, bw, 11, pct, hex_to_rgba(theme.track_bg), hex_to_rgba(theme.quota_high if pct < 75 else theme.quota_mid), bar_style=theme.bar_style)
+        col = theme.quota_high if pct < 75 else theme.quota_mid
+        render_metric_widget("内存", f"{pct:.0f}%", pct, col, f"{tel.get('mem_used_gb', 0)}/{tel.get('mem_total_gb', 0)}G", sub_text=f"{tel.get('mem_used_gb', 0)}G")
     elif mtype == "gpu_monitor":
         util = tel.get("gpu_util")
-        header("GPU", str(tel.get("gpu_name") or ""))
-        txt = f"{util:.0f}%" if util is not None else "iGPU"
-        draw.text((ix, val_y), txt, font=f_big, fill=hex_to_rgba(theme.accent_primary))
-        if tel.get("gpu_temp") is not None:
-            draw.text((ix, y + h - 38), f"{tel['gpu_temp']:.0f}°C · {tel.get('gpu_mem_pct', 0):.0f}%", font=f_sub, fill=hex_to_rgba(theme.ink_muted))
-    elif mtype == "network_speed":
-        up = float(tel.get("net_up_kbps") or 0.0)
-        dn = float(tel.get("net_down_kbps") or 0.0)
-        header("网速")
-        dn_s = f"{dn/1024:.1f} MB/s" if dn >= 1024 else f"{dn:.0f} KB/s"
-        up_s = f"{up/1024:.1f} MB/s" if up >= 1024 else f"{up:.0f} KB/s"
-        draw.text((ix, val_y), f"↓ {dn_s}", font=_theme_num_font(theme, 32), fill=hex_to_rgba(theme.quota_high))
-        draw.text((ix, val_y + 44), f"↑ {up_s}", font=_theme_num_font(theme, 24), fill=hex_to_rgba(theme.accent_primary))
+        val_t = f"{util:.0f}%" if util is not None else "iGPU"
+        sub_t = f"{tel['gpu_temp']:.0f}°C" if tel.get("gpu_temp") is not None else ""
+        render_metric_widget("GPU", val_t, float(util) if util is not None else None, theme.accent_primary, str(tel.get("gpu_name") or ""), sub_text=sub_t)
     elif mtype == "disk_usage":
         pct = float(tel.get("disk_pct") or 0.0)
-        header("磁盘", f"剩 {tel.get('disk_free_gb', 0)}G")
-        draw.text((ix, val_y), f"{pct:.0f}%", font=f_big, fill=hex_to_rgba(theme.ink_primary))
-        _draw_progress_bar(draw, ix, y + h - 34, bw, 11, pct, hex_to_rgba(theme.track_bg), hex_to_rgba(theme.accent_primary), bar_style=theme.bar_style)
+        render_metric_widget("磁盘", f"{pct:.0f}%", pct, theme.ink_primary, f"剩{tel.get('disk_free_gb', 0)}G", sub_text=f"剩{tel.get('disk_free_gb', 0)}G")
     elif mtype == "battery_power":
         bp = tel.get("battery_pct")
         plugged = tel.get("battery_plugged", True)
-        header("电源", "AC" if plugged else "BAT")
-        draw.text((ix, val_y), f"{bp:.0f}%" if bp is not None else "AC", font=f_big, fill=hex_to_rgba(theme.quota_high if plugged else theme.quota_mid))
+        render_metric_widget("电源", f"{bp:.0f}%" if bp is not None else "AC", float(bp) if bp is not None else None, theme.quota_high if plugged else theme.quota_mid, "AC" if plugged else "BAT")
+    elif mtype == "network_speed":
+        top_cy = draw_hdr("网速", accent=theme.quota_high)
+        up = float(tel.get("net_up_kbps") or 0.0)
+        dn = float(tel.get("net_down_kbps") or 0.0)
+        dn_s = f"↓ {dn/1024:.1f}M" if dn >= 1024 else f"↓ {dn:.0f}K"
+        up_s = f"↑ {up/1024:.1f}M" if up >= 1024 else f"↑ {up:.0f}K"
+        f_dn = _fit_font(draw, dn_s, theme, 32 if micro else 38, 16, bw, 46, prefer_num=True)
+        f_up = _fit_font(draw, up_s, theme, 24 if micro else 28, 14, bw, 36, prefer_num=True)
+        draw.text((ix, top_cy + 4), dn_s, font=f_dn, fill=hex_to_rgba(theme.quota_high))
+        draw.text((ix, top_cy + int(_text_height(draw, dn_s, f_dn)) + 14), up_s, font=f_up, fill=hex_to_rgba(theme.accent_primary))
     elif mtype == "system_uptime":
         up_h = int((tel.get("uptime_s") or 0) // 3600)
-        header("运行", f"{tel.get('proc_count', 0)} proc")
-        draw.text((ix, val_y), f"{up_h}h", font=f_big, fill=hex_to_rgba(theme.ink_primary))
+        render_metric_widget("运行", f"{up_h}h", None, theme.ink_primary, f"{tel.get('proc_count', 0)} proc")
     elif mtype == "process_top":
-        header("Top 进程")
-        draw.text((ix, val_y + 8), _truncate_text(draw, str(tel.get("top_proc") or "—"), _load_font("cjk_bold", 22), bw), font=_load_font("cjk_bold", 22), fill=hex_to_rgba(theme.ink_primary))
+        top_cy = draw_hdr("Top 进程")
+        txt = str(tel.get("top_proc") or "—")
+        f_p = _fit_font(draw, txt, theme, 22, 14, bw, 36, prefer_num=False)
+        draw.text((ix, top_cy + 10), _truncate_text(draw, txt, f_p, bw), font=f_p, fill=hex_to_rgba(theme.ink_primary))
     elif mtype == "git_workspace":
         br = tel.get("git_branch") or "main"
         dirty = int(tel.get("git_dirty") or 0)
-        header("Git")
-        draw.text((ix, val_y), br, font=_theme_num_font(theme, 32), fill=hex_to_rgba(theme.accent_primary))
-        draw.text((ix, val_y + 48), f"{dirty} dirty" if dirty else "clean", font=f_sub, fill=hex_to_rgba(theme.quota_mid if dirty else theme.quota_high))
+        render_metric_widget("Git", br, None, theme.accent_primary, sub_text=f"{dirty} dirty" if dirty else "clean")
     elif mtype == "quota_summary":
-        header("额度总览")
-        lines = [f"{a.display_name}: {format_tokens(a.quota.tokens_5h)} tok" for a in snap.agents[:3]] or ["—"]
+        top_cy = draw_hdr("额度总览")
+        f_sub = _load_font("cjk_reg", 15 if micro else 17)
+        lines = [f"{a.display_name}: {format_tokens(a.quota.tokens_5h)}" for a in snap.agents[:3]] or ["—"]
         for i_l, ln in enumerate(lines):
-            draw.text((ix, val_y + i_l * 32), _truncate_text(draw, ln, f_sub, bw), font=f_sub, fill=hex_to_rgba(theme.ink_primary))
+            if top_cy + i_l * 26 + 22 <= y + h - pad:
+                draw.text((ix, top_cy + i_l * 26), _truncate_text(draw, ln, f_sub, bw), font=f_sub, fill=hex_to_rgba(theme.ink_primary))
     elif mtype == "pomodoro_timer":
         mins = max(1, int(prefs.get("pomodoro_min") or 25))
         rem = (mins * 60) - (int(snap.now_ts) % (mins * 60))
-        header("番茄钟")
-        draw.text((ix, val_y), f"{rem // 60:02d}:{rem % 60:02d}", font=f_big, fill=hex_to_rgba(theme.accent_primary))
+        pct = (rem / (mins * 60.0)) * 100.0
+        render_metric_widget("番茄钟", f"{rem // 60:02d}:{rem % 60:02d}", pct if style == "ring" else None, theme.accent_primary)
     elif mtype == "countdown_target":
         title = str(prefs.get("countdown_title") or "目标")
         target_s = str(prefs.get("countdown_date") or "2026-12-31")
@@ -1155,45 +1417,35 @@ def _draw_info_widget(
             days = max(0, (datetime.strptime(target_s, "%Y-%m-%d").date() - datetime.now().date()).days)
         except Exception:
             days = 0
-        header("倒计时", title)
-        draw.text((ix, val_y), f"{days}d", font=f_big, fill=hex_to_rgba(theme.accent_primary))
+        render_metric_widget("倒计时", f"{days}d", None, theme.accent_primary, title)
     elif mtype == "world_clock":
         city = str(prefs.get("world_city") or "Tokyo")
         off = int(prefs.get("world_tz_offset") or 9)
         wt = datetime.fromtimestamp(snap.now_ts, tz=timezone.utc) + timedelta(hours=off)
-        header("世界钟", city)
-        draw.text((ix, val_y), wt.strftime("%H:%M"), font=f_big, fill=hex_to_rgba(theme.ink_primary))
+        render_metric_widget("世界钟", wt.strftime("%H:%M"), None, theme.ink_primary, city)
     elif mtype == "todo_focus":
-        items = prefs.get("todo_items") or ["—"]
-        header("待办")
-        for i_t, it in enumerate(items[:3]):
-            draw.text((ix, val_y + i_t * 30), _truncate_text(draw, f"• {it}", f_sub, bw), font=f_sub, fill=hex_to_rgba(theme.ink_primary))
+        top_cy = draw_hdr("待办")
+        f_sub = _load_font("cjk_reg", 15 if micro else 17)
+        for i_t, it in enumerate((prefs.get("todo_items") or ["—"])[:3]):
+            if top_cy + i_t * 26 + 20 <= y + h - pad:
+                draw.text((ix, top_cy + i_t * 26), _truncate_text(draw, f"• {it}", f_sub, bw), font=f_sub, fill=hex_to_rgba(theme.ink_primary))
     elif mtype == "ambient_visualizer":
-        header("律动")
-        bars = 12
-        bar_w = max(8, (bw - (bars - 1) * 6) // bars)
+        top_cy = draw_hdr("律动")
+        bars = max(6, min(14, bw // 18))
+        bar_w = max(6, (bw - (bars - 1) * 5) // bars)
         cpu = float(tel.get("cpu_pct") or 18.0)
+        avail_bh = max(20, y + h - pad - top_cy - 6)
         for bi in range(bars):
             amp = 0.25 + 0.70 * abs(math.sin(snap.now_ts * 3.0 + bi * 0.55)) * min(1.0, 0.35 + cpu / 100.0)
-            bh = int((h - 82) * amp)
-            bx = ix + bi * (bar_w + 6)
-            by = y + h - 22 - bh
-            draw.rounded_rectangle([bx, by, bx + bar_w, y + h - 22], radius=bar_w // 2, fill=hex_to_rgba(theme.accent_primary, 200))
+            bh = int(avail_bh * amp)
+            bx = ix + bi * (bar_w + 5)
+            by = y + h - pad - bh
+            draw.rounded_rectangle([bx, by, bx + bar_w, y + h - pad], radius=bar_w // 2, fill=hex_to_rgba(theme.accent_primary, 205))
     else:
-        lbl_map = {
-            "media_now_playing": "媒体",
-            "daily_quote": "短句",
-            "custom_text": "便签",
-            "webhook_feed": "Webhook",
-            "stock_crypto": "行情",
-        }
-        header(lbl_map.get(mtype, mtype))
-        txt_map = {
-            "media_now_playing": "Audio Ready",
-            "daily_quote": "Less, but better.",
-            "custom_text": str(prefs.get("custom_note") or "Trofeo 9.16"),
-            "webhook_feed": (snap.current_agent.important_prompt if snap.current_agent else "—"),
-            "stock_crypto": str(prefs.get("stock_symbol") or "NVDA / BTC"),
-        }
+        lbl_map = {"media_now_playing": "媒体", "daily_quote": "短句", "custom_text": "便签", "webhook_feed": "Webhook", "stock_crypto": "行情"}
+        top_cy = draw_hdr(lbl_map.get(mtype, mtype))
+        txt_map = {"media_now_playing": "Audio Ready", "daily_quote": "Less, but better.", "custom_text": str(prefs.get("custom_note") or "Trofeo 9.16"), "webhook_feed": (snap.current_agent.important_prompt if snap.current_agent else "—"), "stock_crypto": str(prefs.get("stock_symbol") or "NVDA / BTC")}
+        f_sub = _load_font("cjk_reg", 16 if micro else 18)
         for i_l, ln in enumerate(_wrap_lines(draw, txt_map.get(mtype, ""), f_sub, bw)[:3]):
-            draw.text((ix, val_y + i_l * 30), ln, font=f_sub, fill=hex_to_rgba(theme.ink_primary))
+            if top_cy + i_l * 26 + 20 <= y + h - pad:
+                draw.text((ix, top_cy + i_l * 26), ln, font=f_sub, fill=hex_to_rgba(theme.ink_primary))

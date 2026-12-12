@@ -1,4 +1,4 @@
-"""Trofeo Glance v2.1 Studio Web Server, Live Widget Thumbnails, and Cross-Platform Autostart."""
+"""Trofeo Glance v2.2 Studio Web Server: 4-slot 2x2 Layout, Icon Picker, Agent/Board Toggles & Presets."""
 from __future__ import annotations
 
 import base64
@@ -20,11 +20,12 @@ from PIL import Image
 from .agent_registry import AGENT_REGISTRY, resolve_agent_spec
 from .collectors import AgentAggregator
 from .collectors.custom_store import build_demo_agents
-from .config import ConfigManager
+from .config import ConfigManager, LAYOUT_PRESETS
 from .design_themes import get_design_theme, import_design_md_theme, list_all_themes
 from .models import DisplaySnapshot, WeatherInfo
 from .pet_engine import PetEngine
 from .renderer.canvas import render_frame, render_widget_thumbnail
+from .renderer.widget_icons import DEFAULT_WIDGET_ICONS, WIDGET_ICON_KEYS, render_widget_icon
 from .widgets import WIDGET_CATALOG
 
 
@@ -158,7 +159,7 @@ _STUDIO_HTML = """<!doctype html>
   :root { --bg:#e9eae6; --glass:rgba(255,255,255,0.74); --border:rgba(255,255,255,0.92); --line:#d8dce2; --ink:#1e2328; --muted:#5f666f; --accent:#1a73e8; --ok:#188038; --warn:#ea580c; }
   * { box-sizing:border-box; font-family:"Microsoft YaHei UI","PingFang SC","Segoe UI",sans-serif; }
   body { margin:0; background:radial-gradient(circle at 12% 10%, #dce4ed, transparent 45%), radial-gradient(circle at 88% 85%, #f3f1eb, transparent 50%), var(--bg); color:var(--ink); min-height:100vh; }
-  .shell { max-width:1360px; margin:0 auto; padding:14px 20px 26px; }
+  .shell { max-width:1380px; margin:0 auto; padding:14px 20px 26px; }
   header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
   h1 { margin:0; font-size:18px; font-weight:700; letter-spacing:-0.01em; }
   .pill { display:inline-flex; align-items:center; gap:7px; padding:6px 13px; border-radius:999px; background:var(--glass); backdrop-filter:blur(14px); border:1px solid var(--border); font-size:12px; color:var(--muted); }
@@ -180,20 +181,36 @@ _STUDIO_HTML = """<!doctype html>
   .btn.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
 
-  /* Columns & Direct Drag-Drop */
-  .cols-board { display:flex; gap:12px; overflow-x:auto; padding:4px 2px; min-height:176px; }
-  .col-box { flex:1; min-width:210px; background:rgba(255,255,255,0.88); border:2px dashed #c8d0dc; border-radius:14px; padding:10px; cursor:grab; transition:.15s; }
+  /* Columns & 2x2 Sub-Grid */
+  .cols-board { display:flex; gap:12px; overflow-x:auto; padding:4px 2px; min-height:185px; }
+  .col-box { flex:1; min-width:220px; background:rgba(255,255,255,0.88); border:2px dashed #c8d0dc; border-radius:14px; padding:10px; cursor:grab; transition:.15s; }
   .col-box.drag-over { border-color:var(--accent); background:#e8f0fe; transform:scale(1.01); }
-  .mod-item { display:flex; justify-content:space-between; align-items:center; gap:6px; padding:7px 9px; margin-top:7px; background:#f2f5f9; border:1px solid #dfe5ee; border-radius:9px; font-size:12px; font-weight:600; cursor:grab; }
+  .mods-wrap { display:flex; flex-direction:column; gap:6px; margin-top:8px; }
+  .mods-wrap.grid2x2 { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+  .mod-item { display:flex; justify-content:space-between; align-items:center; gap:5px; padding:7px 8px; background:#f2f5f9; border:1.5px solid #dfe5ee; border-radius:9px; font-size:12px; font-weight:600; cursor:pointer; }
+  .mod-item.selected { border-color:var(--accent); background:#e8f0fe; }
+  .mod-left { display:flex; align-items:center; gap:6px; min-width:0; }
+  .mod-left img { width:16px; height:16px; flex-shrink:0; }
+  .mod-left span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 
-  /* Widget Visual Thumbnail Picker (Zero Descriptions) */
-  .widget-lib { display:grid; grid-template-columns:repeat(auto-fill,minmax(178px,1fr)); gap:10px; margin-top:12px; }
+  /* Inspector Drawer */
+  .inspector { margin-top:10px; padding:12px 14px; border-radius:14px; background:rgba(255,255,255,0.85); border:1px solid var(--line); display:none; }
+  .inspector.open { display:block; }
+  .chip-toggle { padding:5px 12px; border-radius:999px; border:1px solid var(--line); background:#f5f7fa; color:var(--muted); font-size:12px; font-weight:600; cursor:pointer; }
+  .chip-toggle.on { background:#e8f0fe; border-color:var(--accent); color:var(--accent); }
+  .icon-picker { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .ic-btn { width:34px; height:34px; padding:5px; border-radius:9px; border:1.5px solid var(--line); background:#fff; cursor:pointer; display:flex; align-items:center; justify-content:center; }
+  .ic-btn.active { border-color:var(--accent); background:#e8f0fe; }
+  .ic-btn img { width:20px; height:20px; }
+
+  /* Widget Visual Thumbnail Picker */
+  .widget-lib { display:grid; grid-template-columns:repeat(auto-fill,minmax(172px,1fr)); gap:10px; margin-top:12px; }
   .w-tile { background:#fff; border:1px solid var(--line); border-radius:13px; padding:7px; cursor:grab; transition:.15s; display:flex; flex-direction:column; gap:5px; user-select:none; }
   .w-tile:hover { border-color:var(--accent); transform:translateY(-2px); box-shadow:0 6px 16px rgba(26,115,232,.14); }
   .w-tile img { width:100%; aspect-ratio:2/1; border-radius:8px; object-fit:cover; display:block; background:#eef1f5; pointer-events:none; }
   .w-tile span { font-size:12px; font-weight:700; text-align:center; color:var(--ink); }
 
-  /* Themes Gallery (Preview + Name + Swatches Only) */
+  /* Themes */
   .themes-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(275px,1fr)); gap:12px; margin-top:12px; }
   .th-card { background:#fff; border:2px solid var(--line); border-radius:14px; padding:9px; cursor:pointer; transition:.15s; }
   .th-card.active { border-color:var(--accent); box-shadow:0 6px 18px rgba(26,115,232,.18); }
@@ -203,7 +220,6 @@ _STUDIO_HTML = """<!doctype html>
   .swatches { display:flex; gap:4px; }
   .sw { width:12px; height:12px; border-radius:50%; border:1px solid rgba(0,0,0,.12); }
 
-  /* Pet */
   .pet-card { display:inline-flex; flex-direction:column; align-items:center; gap:5px; padding:10px 14px; border-radius:13px; border:2px solid var(--line); background:#fff; cursor:pointer; }
   .pet-card.active { border-color:var(--accent); background:#eff6ff; }
 </style>
@@ -231,12 +247,15 @@ _STUDIO_HTML = """<!doctype html>
     <button class="tab-btn" onclick="openTab('tabHardware', this)">设置</button>
   </div>
 
-  <!-- Tab 1: Direct Drag-and-Drop Layout -->
+  <!-- Tab 1: Layout + Presets + 4-Slot 2x2 + Module Inspector -->
   <div id="tabLayout" class="panel active glass-card">
     <div class="row" style="justify-content:space-between;margin-bottom:8px;">
       <div class="row">
         <button class="btn" onclick="addColumn()">+ 分栏</button>
-        <button class="btn" onclick="resetDefaultLayout()">重置</button>
+        <button class="btn" onclick="applyPreset('classic_3col')">经典三栏</button>
+        <button class="btn" onclick="applyPreset('geek_2x2')">极客 2×2</button>
+        <button class="btn" onclick="applyPreset('dual_board_2x2')">双屏看板</button>
+        <button class="btn" onclick="applyPreset('focus_2col')">纯净双栏</button>
         <button class="btn primary" onclick="saveLayout()">应用</button>
       </div>
       <div class="row" style="font-size:12px;color:var(--muted);">
@@ -244,7 +263,9 @@ _STUDIO_HTML = """<!doctype html>
         <select id="targetColSel" style="width:auto;"></select>
       </div>
     </div>
+
     <div id="colsBoard" class="cols-board"></div>
+    <div id="modInspector" class="inspector"></div>
     <div id="widgetLib" class="widget-lib"></div>
   </div>
 
@@ -342,6 +363,7 @@ _STUDIO_HTML = """<!doctype html>
         <input id="pPrompt" value="正在执行接口测试…" style="margin-top:8px;width:100%;" />
         <div class="row" style="margin-top:10px;">
           <button class="btn primary" onclick="pushTestAgent()">推送</button>
+          <a class="btn" href="/api/export-config" download="trofeo_config.json" style="text-decoration:none;padding:7px 12px;border-radius:9px;">导出配置</a>
         </div>
       </div>
     </div>
@@ -353,8 +375,10 @@ document.getElementById('bridgeUrl').value = location.origin + '/frame.jpg';
 let curCfg = {};
 let curLayout = [];
 let widgetCatalog = [];
+let widgetIcons = [];
 let themesLoaded = false;
-let dragPayload = null; // {kind:'new_widget', type, title} | {kind:'col', colIdx} | {kind:'mod', colIdx, modIdx}
+let dragPayload = null;
+let selLoc = {colIdx: 1, modIdx: 0};
 
 function openTab(id, btn) {
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -376,6 +400,7 @@ async function loadState() {
       syncFormFromCfg();
       renderColsBoard();
       renderWidgetLib();
+      renderInspector();
     }
     document.getElementById('demoBtn').textContent = s.demo_mode ? '实况' : '演示';
   } catch (e) {}
@@ -397,12 +422,13 @@ function syncFormFromCfg() {
   document.getElementById('petScaleLbl').textContent = (curCfg.pet_scale || 1.0) + 'x';
 }
 
-async function loadWidgets() {
-  const r = await fetch('/api/widgets');
-  const d = await r.json();
-  widgetCatalog = d.widgets || [];
+async function loadWidgetsAndIcons() {
+  const [wr, ir] = await Promise.all([fetch('/api/widgets'), fetch('/api/widget-icons')]);
+  widgetCatalog = (await wr.json()).widgets || [];
+  widgetIcons = (await ir.json()).icons || [];
   renderWidgetLib();
   renderColsBoard();
+  renderInspector();
 }
 
 function renderWidgetLib() {
@@ -462,26 +488,35 @@ function renderColsBoard() {
       } else if (dragPayload.kind === 'mod') {
         const srcCol = curLayout[dragPayload.colIdx];
         const m = srcCol.modules.splice(dragPayload.modIdx, 1)[0];
-        if ((col.modules || []).length >= 2) col.modules.shift();
+        if ((col.modules || []).length >= 4) col.modules.shift();
         col.modules.push(m);
+        selLoc = {colIdx: ci, modIdx: col.modules.length - 1};
         renderColsBoard();
+        renderInspector();
         saveLayout();
       }
       dragPayload = null;
     };
 
     const wPct = Math.round((col.weight || 0.25) * 100);
-    box.innerHTML = `
+    const hdr = document.createElement('div');
+    hdr.innerHTML = `
       <div class="row" style="justify-content:space-between;">
         <b>#${ci + 1} · ${wPct}%</b>
         <button class="btn" style="padding:2px 8px;font-size:11px;" onclick="removeCol(${ci})">✕</button>
       </div>
       <input type="range" min="12" max="70" value="${wPct}" style="margin-top:6px;" oninput="curLayout[${ci}].weight=this.value/100;this.previousElementSibling.firstElementChild.textContent='#${ci+1} · '+this.value+'%'" onchange="saveLayout()" />
     `;
-    (col.modules || []).forEach((m, mi) => {
+    box.appendChild(hdr);
+
+    const mods = col.modules || [];
+    const wrap = document.createElement('div');
+    wrap.className = 'mods-wrap' + (mods.length >= 4 ? ' grid2x2' : '');
+    mods.forEach((m, mi) => {
       const meta = widgetCatalog.find(w => w.widget_type === m.type);
+      const isSel = selLoc.colIdx === ci && selLoc.modIdx === mi;
       const item = document.createElement('div');
-      item.className = 'mod-item';
+      item.className = 'mod-item' + (isSel ? ' selected' : '');
       item.draggable = true;
       item.ondragstart = (e) => {
         e.stopPropagation();
@@ -489,54 +524,152 @@ function renderColsBoard() {
         e.dataTransfer.setData('text/plain', m.type);
       };
       item.ondragend = () => { dragPayload = null; };
-      item.innerHTML = `<span>${meta ? meta.name : m.type}</span>
-        <span>
-          ${mi > 0 ? `<button class="btn" style="padding:1px 6px;" onclick="moveMod(${ci},${mi},-1)">↑</button>` : ''}
-          <button class="btn" style="padding:1px 6px;" onclick="removeMod(${ci},${mi})">✕</button>
-        </span>`;
-      box.appendChild(item);
+      item.onclick = (e) => {
+        if (e.target.tagName === 'BUTTON') return;
+        selLoc = {colIdx: ci, modIdx: mi};
+        renderColsBoard();
+        renderInspector();
+      };
+      const icKey = m.icon || 'sparkle';
+      const icHtml = icKey !== 'none' ? `<img src="/api/widget-icon/${encodeURIComponent(icKey)}.png" />` : '';
+      item.innerHTML = `<div class="mod-left">${icHtml}<span>${m.label || (meta ? meta.name : m.type)}</span></div>
+        <span><button class="btn" style="padding:1px 5px;" onclick="removeMod(${ci},${mi})">✕</button></span>`;
+      wrap.appendChild(item);
     });
+    box.appendChild(wrap);
     board.appendChild(box);
   });
   if (Number(prevSel) < curLayout.length) sel.value = prevSel;
 }
 
+function renderInspector() {
+  const ins = document.getElementById('modInspector');
+  const col = curLayout[selLoc.colIdx];
+  const mod = col && col.modules ? col.modules[selLoc.modIdx] : null;
+  if (!mod) { ins.className = 'inspector'; ins.innerHTML = ''; return; }
+  ins.className = 'inspector open';
+
+  if (mod.type === 'agent_stage') {
+    const ad = curCfg.agent_display || {};
+    const toggles = [
+      ['show_brand_icon', '品牌图标'], ['show_agent_name', '智能体名'], ['show_project_name', '项目名'],
+      ['show_chat_title', '对话任务'], ['show_status_phrase', '状态短语'], ['show_status_badge', '状态胶囊'],
+      ['show_prompt', '动作摘要'], ['show_elapsed', '时长'], ['show_step', 'Step'],
+    ];
+    ins.innerHTML = `
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+        <b>智能体显示控制</b>
+        <div class="row">
+          <select onchange="patchAgentDisplay({primary_header:this.value})" style="padding:4px 8px;">
+            <option value="project" ${ad.primary_header==='project'?'selected':''}>项目名优先</option>
+            <option value="chat" ${ad.primary_header==='chat'?'selected':''}>对话名优先</option>
+            <option value="agent" ${ad.primary_header==='agent'?'selected':''}>智能体名优先</option>
+          </select>
+          <select onchange="patchAgentDisplay({layout_mode:this.value})" style="padding:4px 8px;">
+            <option value="auto" ${ad.layout_mode==='auto'?'selected':''}>自动分屏</option>
+            <option value="single" ${ad.layout_mode==='single'?'selected':''}>单卡特写</option>
+            <option value="split_2" ${ad.layout_mode==='split_2'?'selected':''}>1:1 分屏</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">${toggles.map(([k, lbl]) => `<button class="chip-toggle ${ad[k]!==false?'on':''}" onclick="toggleAgentKey('${k}')">${lbl}</button>`).join('')}</div>
+    `;
+    return;
+  }
+
+  if (mod.type === 'agent_board') {
+    const bd = curCfg.board_display || {};
+    const toggles = [
+      ['show_agent_badge', '智能体标'], ['show_project', '项目名'], ['show_model', '当前模型'],
+      ['show_step', '工作 Step'], ['show_quota_5h', '5小时'], ['show_quota_7d', '本周7天'], ['show_reset_time', '重置时间'],
+    ];
+    ins.innerHTML = `
+      <div style="margin-bottom:8px;"><b>Board 显示控制</b></div>
+      <div class="row">${toggles.map(([k, lbl]) => `<button class="chip-toggle ${bd[k]!==false?'on':''}" onclick="toggleBoardKey('${k}')">${lbl}</button>`).join('')}</div>
+    `;
+    return;
+  }
+
+  // Parameter / Info Widget Inspector: Custom Icon + Visualization Style + Label
+  const curIcon = mod.icon || 'sparkle';
+  const curStyle = mod.style || 'bar';
+  const styles = [['bar','条形'], ['ring','圆环'], ['sparkline','折线'], ['minimal','极简']];
+  ins.innerHTML = `
+    <div class="row" style="justify-content:space-between;">
+      <div class="row">
+        <b>样式</b>
+        ${styles.map(([sk, sl]) => `<button class="chip-toggle ${curStyle===sk?'on':''}" onclick="updateSelectedMod({style:'${sk}'})">${sl}</button>`).join('')}
+      </div>
+      <div class="row">
+        <input value="${mod.label || ''}" placeholder="自定义标题" style="width:140px;padding:5px 8px;" onchange="updateSelectedMod({label:this.value.trim()})" />
+      </div>
+    </div>
+    <div class="icon-picker">
+      ${widgetIcons.map(k => `<button class="ic-btn ${curIcon===k?'active':''}" title="${k}" onclick="updateSelectedMod({icon:'${k}'})">${k==='none'?'<span style="font-size:11px;">无</span>':`<img src="/api/widget-icon/${encodeURIComponent(k)}.png" />`}</button>`).join('')}
+    </div>
+  `;
+}
+
+async function patchAgentDisplay(patch) {
+  await patchConfig({agent_display: patch});
+  renderInspector();
+}
+async function toggleAgentKey(k) {
+  const cur = (curCfg.agent_display || {})[k] !== false;
+  await patchAgentDisplay({[k]: !cur});
+}
+async function patchBoardDisplay(patch) {
+  await patchConfig({board_display: patch});
+  renderInspector();
+}
+async function toggleBoardKey(k) {
+  const cur = (curCfg.board_display || {})[k] !== false;
+  await patchBoardDisplay({[k]: !cur});
+}
+async function updateSelectedMod(patch) {
+  const col = curLayout[selLoc.colIdx];
+  const mod = col && col.modules ? col.modules[selLoc.modIdx] : null;
+  if (!mod) return;
+  Object.assign(mod, patch);
+  renderColsBoard();
+  renderInspector();
+  await saveLayout();
+}
+
 function addColumn() {
   if (curLayout.length >= 4) return;
-  curLayout.push({id: 'col_' + Date.now(), weight: 0.25, modules: [{type: 'cpu_monitor'}]});
-  renderColsBoard();
-  saveLayout();
+  curLayout.push({id: 'col_' + Date.now(), weight: 0.25, modules: [{type: 'cpu_monitor', icon: 'chip', style: 'ring'}]});
+  selLoc = {colIdx: curLayout.length - 1, modIdx: 0};
+  renderColsBoard(); renderInspector(); saveLayout();
 }
 function removeCol(ci) {
   if (curLayout.length <= 1) return;
   curLayout.splice(ci, 1);
-  renderColsBoard();
-  saveLayout();
+  selLoc = {colIdx: 0, modIdx: 0};
+  renderColsBoard(); renderInspector(); saveLayout();
 }
 function addWidgetToCol(ci, wtype, title) {
   const col = curLayout[ci];
   if (!col) return;
-  if ((col.modules || []).length >= 2) col.modules.shift();
-  col.modules.push({type: wtype, title: title});
-  renderColsBoard();
-  saveLayout();
-}
-function moveMod(ci, mi, d) {
-  const mods = curLayout[ci].modules;
-  const t = mods[mi]; mods[mi] = mods[mi + d]; mods[mi + d] = t;
-  renderColsBoard();
-  saveLayout();
+  if ((col.modules || []).length >= 4) col.modules.shift();
+  col.modules.push({type: wtype, style: 'bar'});
+  selLoc = {colIdx: ci, modIdx: col.modules.length - 1};
+  renderColsBoard(); renderInspector(); saveLayout();
 }
 function removeMod(ci, mi) {
   curLayout[ci].modules.splice(mi, 1);
-  renderColsBoard();
-  saveLayout();
+  selLoc = {colIdx: ci, modIdx: Math.max(0, mi - 1)};
+  renderColsBoard(); renderInspector(); saveLayout();
 }
-async function resetDefaultLayout() {
-  const r = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({reset_layout:true})});
+async function applyPreset(pid) {
+  const r = await fetch('/api/preset/' + encodeURIComponent(pid), {method: 'POST'});
   const d = await r.json();
-  curCfg = d.config; curLayout = JSON.parse(JSON.stringify(curCfg.layout));
-  renderColsBoard();
+  if (d.config) {
+    curCfg = d.config;
+    curLayout = JSON.parse(JSON.stringify(curCfg.layout));
+    selLoc = {colIdx: 0, modIdx: 0};
+    renderColsBoard(); renderInspector();
+  }
 }
 async function saveLayout() { await patchConfig({layout: curLayout}); }
 
@@ -678,7 +811,7 @@ async function pushTestAgent() {
 
 setInterval(() => { document.getElementById('preview').src = '/frame.jpg?t=' + Date.now(); }, 700);
 setInterval(loadState, 1500);
-loadWidgets(); loadState(); loadPets(); refreshAutostart(); loadAgentsSelect();
+loadWidgetsAndIcons(); loadState(); loadPets(); refreshAutostart(); loadAgentsSelect();
 </script>
 </body>
 </html>
@@ -750,6 +883,7 @@ def start_web_server(
     pe = pet_engine or PetEngine()
     theme_preview_cache: dict[str, bytes] = {}
     widget_preview_cache: dict[tuple[str, str], bytes] = {}
+    icon_png_cache: dict[str, bytes] = {}
 
     def _render_theme_thumb(theme_id: str) -> bytes:
         if theme_id in theme_preview_cache:
@@ -777,6 +911,16 @@ def start_web_server(
         if len(widget_preview_cache) > 200:
             widget_preview_cache.clear()
         widget_preview_cache[key] = data
+        return data
+
+    def _render_icon_png(key: str) -> bytes:
+        if key in icon_png_cache:
+            return icon_png_cache[key]
+        im = render_widget_icon(key, 36, "#1E2328")
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        data = buf.getvalue()
+        icon_png_cache[key] = data
         return data
 
     class Handler(BaseHTTPRequestHandler):
@@ -829,8 +973,20 @@ def start_web_server(
                 state = frame_buffer.get_snapshot_dict()
                 state["config"] = config_mgr.to_dict()
                 self._send_json(HTTPStatus.OK, state)
+            elif path == "/api/export-config":
+                self._send_json(HTTPStatus.OK, config_mgr.to_dict())
             elif path == "/api/widgets":
-                self._send_json(HTTPStatus.OK, {"widgets": [w.__dict__ for w in WIDGET_CATALOG]})
+                out = []
+                for w in WIDGET_CATALOG:
+                    d = dict(w.__dict__)
+                    d["default_icon"] = DEFAULT_WIDGET_ICONS.get(w.widget_type, "sparkle")
+                    out.append(d)
+                self._send_json(HTTPStatus.OK, {"widgets": out})
+            elif path == "/api/widget-icons":
+                self._send_json(HTTPStatus.OK, {"icons": list(WIDGET_ICON_KEYS)})
+            elif path.startswith("/api/widget-icon/") and path.endswith(".png"):
+                key = unquote(path[len("/api/widget-icon/") : -4])
+                self._send_bytes(HTTPStatus.OK, "image/png", _render_icon_png(key))
             elif path.startswith("/api/widget-preview/") and path.endswith(".jpg"):
                 wtype = unquote(path[len("/api/widget-preview/") : -4])
                 tid = (qs.get("theme") or [config_mgr.get().theme])[0]
@@ -870,7 +1026,7 @@ def start_web_server(
         def do_POST(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
             try:
-                if path == "/api/config":
+                if path == "/api/config" or path == "/api/import-config":
                     patch = self._read_json()
                     if patch.pop("reset_layout", False):
                         from .config import default_layout
@@ -880,6 +1036,15 @@ def start_web_server(
                     if on_config_updated:
                         on_config_updated()
                     aggregator.poll_once()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "config": config_mgr.to_dict()})
+                elif path.startswith("/api/preset/"):
+                    pid = unquote(path[len("/api/preset/") :].strip("/"))
+                    preset = LAYOUT_PRESETS.get(pid)
+                    if not preset:
+                        raise ValueError("unknown preset")
+                    config_mgr.update({"layout": preset["layout"]})
+                    if on_config_updated:
+                        on_config_updated()
                     self._send_json(HTTPStatus.OK, {"ok": True, "config": config_mgr.to_dict()})
                 elif path == "/api/themes/import":
                     body = self._read_json()

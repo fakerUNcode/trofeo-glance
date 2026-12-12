@@ -1,4 +1,4 @@
-"""Thread-safe configuration management for Trofeo Glance v2.0."""
+"""Thread-safe configuration management for Trofeo Glance v2.2."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -28,31 +28,138 @@ def get_app_data_dir() -> Path:
 DEFAULT_CONFIG_PATH = get_app_data_dir() / "config.json"
 
 
+def default_agent_display() -> dict[str, Any]:
+    return {
+        "show_brand_icon": True,
+        "show_agent_name": True,
+        "show_project_name": True,
+        "show_chat_title": True,
+        "show_status_phrase": True,
+        "show_status_badge": True,
+        "show_prompt": True,
+        "show_elapsed": True,
+        "show_step": False,
+        "primary_header": "project",  # project | chat | agent
+        "layout_mode": "auto",        # auto | single | split_2
+    }
+
+
+def default_board_display() -> dict[str, Any]:
+    return {
+        "show_agent_badge": True,
+        "show_model": True,
+        "show_step": True,
+        "show_project": False,
+        "show_quota_5h": True,
+        "show_quota_7d": True,
+        "show_reset_time": True,
+    }
+
+
 def default_layout() -> list[dict[str, Any]]:
     return [
         {
             "id": "col_left",
             "weight": 0.22,
             "modules": [
-                {"id": "mod_clock", "type": "clock_date", "title": "时钟与日期"},
-                {"id": "mod_weather", "type": "weather_gps", "title": "GPS 天气"},
+                {"id": "mod_clock", "type": "clock_date", "icon": "clock", "style": "bar"},
+                {"id": "mod_weather", "type": "weather_gps", "icon": "globe", "style": "bar"},
             ],
         },
         {
             "id": "col_center",
             "weight": 0.54,
             "modules": [
-                {"id": "mod_agent", "type": "agent_stage", "title": "智能体与双屏状态"},
+                {"id": "mod_agent", "type": "agent_stage", "icon": "sparkle", "style": "bar"},
             ],
         },
         {
             "id": "col_right",
             "weight": 0.24,
             "modules": [
-                {"id": "mod_board", "type": "agent_board", "title": "Board 看板"},
+                {"id": "mod_board", "type": "agent_board", "icon": "chart", "style": "bar"},
             ],
         },
     ]
+
+
+LAYOUT_PRESETS: dict[str, dict[str, Any]] = {
+    "classic_3col": {
+        "name": "经典三栏",
+        "layout": default_layout(),
+    },
+    "geek_2x2": {
+        "name": "极客 2×2",
+        "layout": [
+            {
+                "id": "col_left",
+                "weight": 0.21,
+                "modules": [
+                    {"type": "clock_date", "icon": "clock", "style": "bar"},
+                    {"type": "weather_gps", "icon": "globe", "style": "bar"},
+                ],
+            },
+            {
+                "id": "col_center",
+                "weight": 0.51,
+                "modules": [{"type": "agent_stage", "icon": "sparkle", "style": "bar"}],
+            },
+            {
+                "id": "col_right",
+                "weight": 0.28,
+                "modules": [
+                    {"type": "cpu_monitor", "icon": "chip", "style": "ring"},
+                    {"type": "memory_monitor", "icon": "ram", "style": "bar"},
+                    {"type": "network_speed", "icon": "arrows", "style": "sparkline"},
+                    {"type": "gpu_monitor", "icon": "gpu", "style": "ring"},
+                ],
+            },
+        ],
+    },
+    "dual_board_2x2": {
+        "name": "双屏看板",
+        "layout": [
+            {
+                "id": "col_center",
+                "weight": 0.54,
+                "modules": [{"type": "agent_stage", "icon": "sparkle", "style": "bar"}],
+            },
+            {
+                "id": "col_board",
+                "weight": 0.22,
+                "modules": [{"type": "agent_board", "icon": "chart", "style": "bar"}],
+            },
+            {
+                "id": "col_quad",
+                "weight": 0.24,
+                "modules": [
+                    {"type": "clock_date", "icon": "clock", "style": "bar"},
+                    {"type": "weather_gps", "icon": "globe", "style": "bar"},
+                    {"type": "cpu_monitor", "icon": "chip", "style": "ring"},
+                    {"type": "memory_monitor", "icon": "ram", "style": "ring"},
+                ],
+            },
+        ],
+    },
+    "focus_2col": {
+        "name": "纯净双栏",
+        "layout": [
+            {
+                "id": "col_left",
+                "weight": 0.26,
+                "modules": [
+                    {"type": "clock_date", "icon": "clock", "style": "bar"},
+                    {"type": "weather_gps", "icon": "globe", "style": "bar"},
+                ],
+            },
+            {
+                "id": "col_center",
+                "weight": 0.74,
+                "modules": [{"type": "agent_stage", "icon": "sparkle", "style": "bar"}],
+            },
+        ],
+    },
+}
 
 
 @dataclass
@@ -74,8 +181,10 @@ class AppConfig:
     demo_mode: bool = False
     active_recent_window_s: int = 1800
     pet_id: str = "default_futaba"
-    pet_position: str = "agent_br"  # agent_br | board_br | clock_br | dedicated | hidden
+    pet_position: str = "agent_br"
     pet_scale: float = 1.0
+    agent_display: dict[str, Any] = field(default_factory=default_agent_display)
+    board_display: dict[str, Any] = field(default_factory=default_board_display)
     layout: list[dict[str, Any]] = field(default_factory=default_layout)
     quota_budgets: dict[str, dict[str, int]] = field(default_factory=dict)
     widget_prefs: dict[str, Any] = field(
@@ -85,7 +194,7 @@ class AppConfig:
             "countdown_date": "2026-12-31",
             "world_city": "Tokyo",
             "world_tz_offset": 9,
-            "todo_items": ["检查集成测试覆盖率", "发布 Trofeo Glance v2.0"],
+            "todo_items": ["检查集成测试覆盖率", "发布 Trofeo Glance v2.2"],
             "custom_note": "Keep shipping with clarity.",
             "stock_symbol": "NVDA / BTC",
         }
@@ -97,6 +206,12 @@ class AppConfig:
             rot = "auto"
         pos = self.pet_position if self.pet_position in ("agent_br", "board_br", "clock_br", "dedicated", "hidden") else "agent_br"
         lay = self.layout if (isinstance(self.layout, list) and len(self.layout) >= 1) else default_layout()
+        ag_disp = default_agent_display()
+        if isinstance(self.agent_display, dict):
+            ag_disp.update(self.agent_display)
+        bd_disp = default_board_display()
+        if isinstance(self.board_display, dict):
+            bd_disp.update(self.board_display)
         return AppConfig(
             theme=str(self.theme or "cement_frost"),
             rotation=rot,
@@ -117,6 +232,8 @@ class AppConfig:
             pet_id=str(self.pet_id or "default_futaba"),
             pet_position=pos,
             pet_scale=max(0.5, min(1.6, float(self.pet_scale))),
+            agent_display=ag_disp,
+            board_display=bd_disp,
             layout=deepcopy(lay),
             quota_budgets=deepcopy(self.quota_budgets) if isinstance(self.quota_budgets, dict) else {},
             widget_prefs=deepcopy(self.widget_prefs) if isinstance(self.widget_prefs, dict) else {},
@@ -158,7 +275,6 @@ class ConfigManager:
             pass
 
     def reload_if_changed(self) -> bool:
-        """Hot-reload config if modified externally (e.g., Studio edited config.json)."""
         with self._lock:
             if not self._path.exists():
                 return False
@@ -180,7 +296,10 @@ class ConfigManager:
             cur = asdict(self._config)
             for k, v in patch.items():
                 if k in cur:
-                    cur[k] = v
+                    if k in ("agent_display", "board_display") and isinstance(v, dict) and isinstance(cur[k], dict):
+                        cur[k].update(v)
+                    else:
+                        cur[k] = v
             self._config = AppConfig(**cur).sanitized()
             self._save_unlocked(self._config)
             return AppConfig(**asdict(self._config))

@@ -12,7 +12,7 @@ from typing import Optional
 from ..models import AgentState, AgentStatus
 from ..quota_engine import resolve_agent_quota
 from .custom_store import CustomStore
-from .utils import clean_prompt_text, running_process_names
+from .utils import clean_prompt_text, extract_workspace_name, format_clean_digest, running_process_names
 
 _CODEX_DIR = Path(os.path.expanduser("~/.codex"))
 _CODEX_DB = _CODEX_DIR / "sqlite" / "codex.db"
@@ -127,9 +127,7 @@ class CodexCollector:
             else:
                 status = AgentStatus.DONE
 
-            ws = ""
-            if cwd:
-                ws = str(cwd).replace("\\\\?\\", "").rstrip("\\/").rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+            ws = extract_workspace_name(cwd)
 
             eff_quota = quota
 

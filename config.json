@@ -18,58 +18,5 @@
   "pet_id": "default_futaba",
   "pet_position": "agent_br",
   "pet_scale": 1.0,
-  "layout": [
-    {
-      "id": "col_left",
-      "weight": 0.22,
-      "modules": [
-        {
-          "id": "mod_clock",
-          "type": "clock_date",
-          "title": "时钟与日期"
-        },
-        {
-          "id": "mod_weather",
-          "type": "weather_gps",
-          "title": "GPS 天气"
-        }
-      ]
-    },
-    {
-      "id": "col_center",
-      "weight": 0.54,
-      "modules": [
-        {
-          "id": "mod_agent",
-          "type": "agent_stage",
-          "title": "智能体与双屏状态"
-        }
-      ]
-    },
-    {
-      "id": "col_right",
-      "weight": 0.24,
-      "modules": [
-        {
-          "id": "mod_board",
-          "type": "agent_board",
-          "title": "Board 看板"
-        }
-      ]
-    }
-  ],
-  "quota_budgets": {},
-  "widget_prefs": {
-    "pomodoro_min": 25,
-    "countdown_title": "项目里程碑",
-    "countdown_date": "2026-12-31",
-    "world_city": "Tokyo",
-    "world_tz_offset": 9,
-    "todo_items": [
-      "检查集成测试覆盖率",
-      "发布 Trofeo Glance v2.0"
-    ],
-    "custom_note": "Keep shipping with clarity.",
-    "stock_symbol": "NVDA / BTC"
-  }
+  "quota_budgets": {}
 }

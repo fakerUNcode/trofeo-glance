@@ -10,7 +10,15 @@ import time
 from ..models import AgentState, AgentStatus
 from ..quota_engine import resolve_agent_quota
 from .custom_store import CustomStore
-from .utils import clean_prompt_text, parse_iso_ts, running_process_names, tail_lines
+from .utils import (
+    clean_prompt_text,
+    extract_workspace_name,
+    format_clean_digest,
+    format_tool_action,
+    parse_iso_ts,
+    running_process_names,
+    tail_lines,
+)
 
 _AGY_DIR = Path(os.path.expanduser("~/.gemini/antigravity"))
 _SUMMARIES_DB = _AGY_DIR / "conversation_summaries.db"
@@ -53,22 +61,17 @@ def _inspect_transcript(conv_id: str) -> tuple[str, str, float, int]:
                 needs_input_hint = True
             args = last_tc.get("arguments") or {}
             if isinstance(args, dict):
-                summary = (
-                    args.get("toolSummary")
-                    or args.get("focus")
-                    or args.get("Description")
-                    or ""
-                )
-                if summary:
-                    prompt = clean_prompt_text(str(summary))
+                act = format_tool_action(tname, args)
+                if act:
+                    prompt = act
         content = obj.get("content")
         if isinstance(content, str) and content.strip() and step_type in ("PLANNER_RESPONSE", "GENERIC"):
-            cleaned = clean_prompt_text(content)
+            cleaned = format_clean_digest(content, max_len=88)
             if cleaned:
                 prompt = cleaned
 
     if needs_input_hint and prompt:
-        prompt = f"[等待确认] {prompt}"
+        prompt = f"等待确认 · {prompt}"
     return prompt, model, last_ts, total_tokens
 
 
@@ -126,7 +129,7 @@ class AntigravityCollector:
                 prompt = clean_prompt_text(str(preview))
 
             if is_running:
-                if "[等待确认]" in prompt:
+                if prompt.startswith("等待确认"):
                     status = AgentStatus.NEEDS_INPUT
                 elif last_step_ts and (now - last_step_ts) > 300:
                     status = AgentStatus.STALE
@@ -135,10 +138,7 @@ class AntigravityCollector:
             else:
                 status = AgentStatus.DONE
 
-            ws_name = ""
-            if ws_uris:
-                first_ws = str(ws_uris).split(",")[0].strip().rstrip("/")
-                ws_name = first_ws.rsplit("/", 1)[-1] if "/" in first_ws else first_ws
+            ws_name = extract_workspace_name(ws_uris)
 
             quota = resolve_agent_quota(
                 "antigravity",

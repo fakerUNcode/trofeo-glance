@@ -74,6 +74,8 @@ def main() -> int:
             pet_scale=c.pet_scale,
             telemetry=tel,
             widget_prefs=c.widget_prefs,
+            agent_display=c.agent_display,
+            board_display=c.board_display,
         )
         out = Path(args.render_sample)
         out.parent.mkdir(parents=True, exist_ok=True)

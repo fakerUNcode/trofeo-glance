@@ -10,7 +10,8 @@ from pathlib import Path
 from trofeo_glance.agent_registry import AGENT_REGISTRY, resolve_agent_spec
 from trofeo_glance.collectors import AgentAggregator
 from trofeo_glance.collectors.custom_store import CustomStore, build_demo_agents
-from trofeo_glance.config import ConfigManager
+from trofeo_glance.collectors.utils import extract_workspace_name, format_clean_digest, format_tool_action
+from trofeo_glance.config import ConfigManager, LAYOUT_PRESETS
 from trofeo_glance.design_themes import BUILTIN_THEMES, get_design_theme
 from trofeo_glance.models import AgentQuota, AgentState, AgentStatus, DisplaySnapshot, QuotaWindow, WeatherInfo
 from trofeo_glance.pet_engine import PetEngine
@@ -18,6 +19,7 @@ from trofeo_glance.quota_engine import build_usage_or_budget_quota, configure_bu
 from trofeo_glance.renderer import HEIGHT, WIDTH, render_frame
 from trofeo_glance.renderer.canvas import render_widget_thumbnail
 from trofeo_glance.renderer.icons import render_agent_icon
+from trofeo_glance.renderer.widget_icons import WIDGET_ICON_KEYS, render_widget_icon
 from trofeo_glance.usb_ly_driver import (
     PID_LY,
     PID_LY1,
@@ -208,6 +210,43 @@ class TestGlanceV2(unittest.TestCase):
         # PyUsbLyBackend instantiates cleanly
         pyusb_drv = PyUsbLyBackend()
         self.assertFalse(pyusb_drv.connected)
+
+    def test_workspace_uri_cleanup_and_v22_2x2_custom_widgets(self) -> None:
+        self.assertEqual(extract_workspace_name('["file:///d%3A/workspace/liming"]'), "liming")
+        self.assertEqual(extract_workspace_name('["file:///d:/workspace/%E9%97%B2%E8%81%8A"]'), "闲聊")
+        self.assertEqual(extract_workspace_name(r'\\?\D:\workspace\liming'), "liming")
+
+        act = format_tool_action("edit_file", {"Path": r"D:\workspace\liming\canvas.py"})
+        self.assertEqual(act, "修改文件 canvas.py")
+        dig = format_clean_digest("## 标题 **完成** `D:\\workspace\\liming\\main.py` 测试 https://example.com")
+        self.assertNotIn("https://", dig)
+        self.assertNotIn("##", dig)
+        self.assertIn("main.py", dig)
+
+        for k in WIDGET_ICON_KEYS:
+            ic = render_widget_icon(k, 24, "#1A73E8")
+            self.assertEqual(ic.size, (24, 24))
+
+        now = time.time()
+        demo = build_demo_agents(now=now)
+        wx = WeatherInfo(city="杭州市", temp_c=14.0, temp_min_c=9.0, temp_max_c=17.0, condition_zh="晴", icon_key="sun", location_source="gps", updated_at=now)
+        pe = PetEngine()
+        tel = SystemTelemetry().sample_once()
+        snap = DisplaySnapshot(now_ts=now, weather=wx, agents=demo[:2], active_index=0)
+
+        # Test all presets including 4-slot 2x2 geek grid
+        for pid, pdata in LAYOUT_PRESETS.items():
+            img = render_frame(
+                snap,
+                theme_name="cement_frost",
+                layout=pdata["layout"],
+                pet_engine=pe,
+                telemetry=tel,
+                agent_display={"show_step": True, "primary_header": "chat", "show_brand_icon": True},
+                board_display={"show_project": True, "show_quota_7d": False},
+            )
+            self.assertEqual(img.size, (WIDTH, HEIGHT))
+            self.assertLess(len(encode_jpeg_for_ly(img)), 450_000)
 
 
 if __name__ == "__main__":

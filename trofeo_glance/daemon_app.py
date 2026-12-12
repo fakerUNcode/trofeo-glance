@@ -202,6 +202,8 @@ def run_daemon(
                 pet_scale=c.pet_scale,
                 telemetry=telemetry.get(),
                 widget_prefs=c.widget_prefs,
+                agent_display=c.agent_display,
+                board_display=c.board_display,
             )
             preview_jpg = _encode_preview_jpeg(img)
             frame_buf.update(img, preview_jpg, snap)
