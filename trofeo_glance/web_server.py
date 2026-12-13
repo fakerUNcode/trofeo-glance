@@ -20,35 +20,68 @@ from PIL import Image
 from .agent_registry import AGENT_REGISTRY, resolve_agent_spec
 from .collectors import AgentAggregator
 from .collectors.custom_store import build_demo_agents
-from .config import ConfigManager, LAYOUT_PRESETS
+from .config import ConfigManager, LAYOUT_PRESETS, convert_columns_to_freeform, get_app_data_dir
 from .design_themes import get_design_theme, import_design_md_theme, list_all_themes
 from .models import DisplaySnapshot, WeatherInfo
 from .pet_engine import PetEngine
 from .renderer.canvas import render_frame, render_widget_thumbnail
 from .renderer.widget_icons import DEFAULT_WIDGET_ICONS, WIDGET_ICON_KEYS, render_widget_icon
+from .web_widget_engine import WEB_WIDGET_TEMPLATES
 from .widgets import WIDGET_CATALOG, get_widget_schema
 
 
 class FrameBuffer:
-    """Thread-safe holder for the latest rendered 1920x462 image + JPEG/PNG bytes."""
+    """Thread-safe holder for the latest rendered 1920x462 image + on-demand JPEG/PNG bytes."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._jpeg: bytes = b""
+        self._cond = threading.Condition(self._lock)
+        self._jpeg: Optional[bytes] = None
         self._png: Optional[bytes] = None
         self._image: Optional[Image.Image] = None
         self._snapshot: Optional[DisplaySnapshot] = None
+        self._extra_state: dict[str, Any] = {}
+        self._seq: int = 0
 
-    def update(self, img: Image.Image, jpeg_bytes: bytes, snap: DisplaySnapshot) -> None:
+    def update(
+        self,
+        img: Image.Image,
+        jpeg_bytes: Optional[bytes],
+        snap: DisplaySnapshot,
+        extra_state: Optional[dict[str, Any]] = None,
+    ) -> None:
         with self._lock:
             self._image = img
             self._jpeg = jpeg_bytes
             self._png = None
             self._snapshot = snap
+            self._seq += 1
+            if isinstance(extra_state, dict):
+                self._extra_state = dict(extra_state)
+            self._cond.notify_all()
+
+    def get_image(self) -> Optional[Image.Image]:
+        with self._lock:
+            return self._image
 
     def get_jpeg(self) -> bytes:
         with self._lock:
+            if self._jpeg:
+                return self._jpeg
+            if self._image is None:
+                return b""
+            out = io.BytesIO()
+            self._image.save(out, format="JPEG", quality=86, subsampling=2, progressive=False)
+            self._jpeg = out.getvalue()
             return self._jpeg
+
+    def wait_for_jpeg(self, last_seq: int, timeout: float = 1.0) -> tuple[int, bytes]:
+        with self._lock:
+            if self._seq == last_seq:
+                self._cond.wait(timeout=timeout)
+            seq = self._seq
+            jpg = self.get_jpeg()
+            return seq, jpg
 
     def get_png(self) -> bytes:
         with self._lock:
@@ -64,8 +97,12 @@ class FrameBuffer:
     def get_snapshot_dict(self) -> dict[str, Any]:
         with self._lock:
             if self._snapshot is None:
-                return {}
-            return self._snapshot.to_dict()
+                out: dict[str, Any] = {}
+            else:
+                out = self._snapshot.to_dict()
+            if self._extra_state:
+                out.update(self._extra_state)
+            return out
 
 
 def _autostart_target_cmd() -> str:
@@ -167,14 +204,14 @@ _STUDIO_HTML = """<!doctype html>
   .dot.ok { background:var(--ok); } .dot.warn { background:var(--warn); }
   .glass-card { background:var(--glass); backdrop-filter:blur(16px); border:1px solid var(--border); border-radius:18px; padding:14px; box-shadow:0 8px 24px rgba(30,35,40,.06); margin-bottom:12px; }
   .preview-img { width:100%; height:auto; display:block; border-radius:12px; aspect-ratio:1920/462; object-fit:contain; background:#e4e5e0; }
-  .tabs { display:flex; gap:8px; margin-bottom:12px; }
+  .tabs { display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap; }
   .tab-btn { padding:8px 20px; border-radius:11px; border:1px solid var(--line); background:rgba(255,255,255,0.68); color:var(--muted); font-weight:600; font-size:13px; cursor:pointer; transition:.15s; }
   .tab-btn.active { background:var(--accent); color:#fff; border-color:var(--accent); }
   .panel { display:none; } .panel.active { display:block; }
   .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:14px; }
   .subcard { background:rgba(255,255,255,0.66); border:1px solid var(--line); border-radius:14px; padding:14px; }
   label { display:block; font-size:12px; color:var(--muted); margin:8px 0 4px; }
-  input, select, button { font-family:inherit; font-size:13px; border-radius:9px; border:1px solid var(--line); padding:7px 10px; background:#fff; color:var(--ink); }
+  input, select, button, textarea { font-family:inherit; font-size:13px; border-radius:9px; border:1px solid var(--line); padding:7px 10px; background:#fff; color:var(--ink); }
   input[type=range] { padding:0; width:100%; accent-color:var(--accent); }
   .btn { cursor:pointer; font-weight:600; background:#f3f5f8; border:1px solid var(--line); transition:.15s; }
   .btn:hover { border-color:var(--accent); background:#e8f0fe; }
@@ -192,6 +229,21 @@ _STUDIO_HTML = """<!doctype html>
   .mod-left { display:flex; align-items:center; gap:6px; min-width:0; }
   .mod-left img { width:16px; height:16px; flex-shrink:0; }
   .mod-left span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+  /* Freeform Visual Canvas (1920x462 scaled) */
+  .backdrop-strip { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:10px 12px; border-radius:12px; background:rgba(248,250,252,0.86); border:1px solid var(--line); margin-bottom:10px; }
+  .ff-stage { position:relative; width:100%; aspect-ratio:1920/462; border-radius:12px; overflow:hidden; border:2px solid #94a3b8; background:#0f172a; user-select:none; margin-bottom:10px; }
+  .ff-underlay { position:absolute; inset:0; width:100%; height:100%; object-fit:fill; opacity:0.65; pointer-events:none; }
+  .ff-layer { position:absolute; border:2px solid rgba(255,255,255,0.75); background:rgba(26,115,232,0.16); border-radius:8px; cursor:move; display:flex; align-items:flex-start; justify-content:space-between; padding:4px 6px; color:#fff; text-shadow:0 1px 3px rgba(0,0,0,.85); font-size:11px; font-weight:700; overflow:hidden; }
+  .ff-layer.selected { border-color:#f59e0b; background:rgba(245,158,11,0.22); box-shadow:0 0 0 2px rgba(245,158,11,.35); }
+  .ff-resize { position:absolute; right:0; bottom:0; width:14px; height:14px; background:#f59e0b; cursor:nwse-resize; border-top-left-radius:4px; }
+
+  /* Scenes & Rules */
+  .scenes-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(215px,1fr)); gap:10px; margin:10px 0 14px; }
+  .sc-card { background:#fff; border:2px solid var(--line); border-radius:13px; padding:10px; cursor:pointer; transition:.15s; }
+  .sc-card.active { border-color:var(--accent); background:#eff6ff; }
+  .rule-row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 10px; background:#fff; border:1px solid var(--line); border-radius:11px; margin-bottom:7px; }
+  .ctx-strip { display:flex; flex-wrap:wrap; gap:10px; padding:9px 12px; border-radius:11px; background:#f1f5f9; border:1px solid var(--line); font-size:12px; color:var(--muted); margin-bottom:10px; }
 
   /* Inspector Drawer */
   .inspector { margin-top:10px; padding:12px 14px; border-radius:14px; background:rgba(255,255,255,0.85); border:1px solid var(--line); display:none; }
@@ -227,7 +279,11 @@ _STUDIO_HTML = """<!doctype html>
 <body>
 <div class="shell">
   <header>
-    <h1>Trofeo Glance</h1>
+    <div class="row">
+      <h1>Trofeo Glance</h1>
+      <select id="hdrSceneSel" onchange="activateScene(this.value)" style="padding:5px 10px;font-weight:600;"></select>
+      <button id="sceneLockBtn" class="chip-toggle" onclick="toggleSceneLock()">自动切换</button>
+    </div>
     <div class="row">
       <div class="pill"><span id="usbDot" class="dot"></span><span id="usbText">检测中</span></div>
       <button class="btn" onclick="stepCarousel(-1)">◀</button>
@@ -241,35 +297,108 @@ _STUDIO_HTML = """<!doctype html>
   </div>
 
   <div class="tabs">
-    <button class="tab-btn active" onclick="openTab('tabLayout', this)">布局</button>
+    <button class="tab-btn active" onclick="openTab('tabLayout', this)">布局与画布</button>
+    <button class="tab-btn" onclick="openTab('tabScenes', this)">场景与规则</button>
     <button class="tab-btn" onclick="openTab('tabThemes', this)">主题</button>
     <button class="tab-btn" onclick="openTab('tabPets', this)">宠物</button>
     <button class="tab-btn" onclick="openTab('tabHardware', this)">设置</button>
   </div>
 
-  <!-- Tab 1: Layout + Presets + 4-Slot 2x2 + Module Inspector -->
+  <!-- Tab 1: Dual-Mode Layout (Columns + Freeform Layers) + Backdrop Strip + Inspector -->
   <div id="tabLayout" class="panel active glass-card">
     <div class="row" style="justify-content:space-between;margin-bottom:8px;">
       <div class="row">
-        <button class="btn" onclick="addColumn()">+ 分栏</button>
-        <button class="btn" onclick="applyPreset('classic_3col')">经典三栏</button>
-        <button class="btn" onclick="applyPreset('geek_2x2')">极客 2×2</button>
-        <button class="btn" onclick="applyPreset('dual_board_2x2')">双屏看板</button>
-        <button class="btn" onclick="applyPreset('focus_2col')">纯净双栏</button>
+        <button id="modeColBtn" class="chip-toggle on" onclick="setLayoutMode('columns')">分栏网格</button>
+        <button id="modeFfBtn" class="chip-toggle" onclick="setLayoutMode('freeform')">自由画布</button>
+        <button class="btn" onclick="convertToFreeform()">分栏转自由图层</button>
+        <span id="colPresetBtns" class="row">
+          <button class="btn" onclick="addColumn()">+ 分栏</button>
+          <button class="btn" onclick="applyPreset('classic_3col')">经典三栏</button>
+          <button class="btn" onclick="applyPreset('geek_2x2')">极客 2×2</button>
+          <button class="btn" onclick="applyPreset('dual_board_2x2')">双屏看板</button>
+          <button class="btn" onclick="applyPreset('focus_2col')">纯净双栏</button>
+        </span>
         <button class="btn primary" onclick="saveLayout()">应用</button>
       </div>
-      <div class="row" style="font-size:12px;color:var(--muted);">
+      <div id="targetColWrap" class="row" style="font-size:12px;color:var(--muted);">
         <span>目标栏</span>
         <select id="targetColSel" style="width:auto;"></select>
       </div>
     </div>
 
+    <div class="backdrop-strip">
+      <b style="font-size:12px;">背景层</b>
+      <select id="bdType" onchange="saveBackdrop()">
+        <option value="theme">主题底纹</option>
+        <option value="living_window">真实天气昼夜全景窗</option>
+        <option value="media_file">动态 GIF / 视频 / 图片</option>
+        <option value="solid">纯色画布</option>
+      </select>
+      <select id="bdStyle" onchange="saveBackdrop()">
+        <option value="city_window">都市窗台</option>
+        <option value="japanese_eaves">日式屋檐</option>
+        <option value="mountain_sea">山海远景</option>
+      </select>
+      <select id="bdWeather" onchange="saveBackdrop()">
+        <option value="auto">实况天气</option><option value="sun">晴</option><option value="cloudy">多云</option>
+        <option value="rain">雨景</option><option value="storm">雷雨</option><option value="snow">雪景</option><option value="fog">薄雾</option>
+      </select>
+      <select id="bdTime" onchange="saveBackdrop()">
+        <option value="auto">实时昼夜</option><option value="dawn">清晨</option><option value="day">白昼</option><option value="sunset">傍晚</option><option value="night">深夜</option>
+      </select>
+      <input id="bdColor" type="color" value="#10141E" onchange="saveBackdrop()" style="width:42px;height:30px;padding:2px;" />
+      <select id="bdAsset" onchange="saveBackdrop()" style="max-width:160px;"></select>
+      <input id="bdUploadFile" type="file" accept=".png,.jpg,.jpeg,.webp,.gif,.mp4,.webm" style="max-width:190px;padding:4px;" onchange="uploadBackdropAsset()" />
+      <span style="font-size:12px;color:var(--muted);">压暗</span>
+      <input id="bdDim" type="range" min="0" max="75" step="5" value="0" style="width:85px;" onchange="saveBackdrop()" />
+    </div>
+
     <div id="colsBoard" class="cols-board"></div>
+    <div id="freeformWrap" style="display:none;">
+      <div id="ffStage" class="ff-stage">
+        <img id="ffUnderlay" class="ff-underlay" src="/frame.jpg" alt="" />
+        <div id="ffLayersDom"></div>
+      </div>
+    </div>
     <div id="modInspector" class="inspector"></div>
     <div id="widgetLib" class="widget-lib"></div>
   </div>
 
-  <!-- Tab 2: Themes -->
+  <!-- Tab 2: Scenes & Auto-Switch Rules -->
+  <div id="tabScenes" class="panel glass-card">
+    <div class="ctx-strip">
+      <span>当前生效：<b id="ctxSceneLbl">—</b></span>
+      <span>原因：<b id="ctxReasonLbl">—</b></span>
+      <span>前台窗口：<b id="ctxProcLbl">—</b></span>
+      <span>闲置：<b id="ctxIdleLbl">0s</b></span>
+      <span>媒体：<b id="ctxMediaLbl">未播放</b></span>
+      <span>频谱引擎：<b id="ctxAudioLbl">—</b></span>
+    </div>
+
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <b>我的场景预设（每个场景独立保存背景、主题、布局与帧率）</b>
+      <div class="row">
+        <button class="btn" onclick="createNewScene()">+ 新建空白场景</button>
+        <button class="btn" onclick="duplicateActiveScene()">复制当前场景</button>
+      </div>
+    </div>
+    <div id="scenesGrid" class="scenes-grid"></div>
+
+    <div class="row" style="justify-content:space-between;margin:14px 0 8px;">
+      <div class="row">
+        <b>自动场景切换规则</b>
+        <button id="autoRuleToggle" class="chip-toggle on" onclick="toggleAutoScene()">✓ 已开启自动规则</button>
+        <button id="urgentBannerToggle" class="chip-toggle on" onclick="toggleUrgentBanner()">✓ AI紧急事件5秒顶部横幅</button>
+      </div>
+      <div class="row">
+        <button class="btn" onclick="addRule()">+ 添加规则</button>
+        <button class="btn primary" onclick="saveScenesAndRules()">保存规则</button>
+      </div>
+    </div>
+    <div id="rulesList"></div>
+  </div>
+
+  <!-- Tab 3: Themes -->
   <div id="tabThemes" class="panel glass-card">
     <div class="row" style="justify-content:flex-end;">
       <input id="mdSlug" placeholder="awesome-design-md slug" style="width:220px;" />
@@ -278,7 +407,7 @@ _STUDIO_HTML = """<!doctype html>
     <div id="themesGrid" class="themes-grid"></div>
   </div>
 
-  <!-- Tab 3: Pets -->
+  <!-- Tab 4: Pets -->
   <div id="tabPets" class="panel glass-card">
     <div class="grid2">
       <div class="subcard">
@@ -331,7 +460,7 @@ _STUDIO_HTML = """<!doctype html>
     </div>
   </div>
 
-  <!-- Tab 4: Settings -->
+  <!-- Tab 5: Settings -->
   <div id="tabHardware" class="panel glass-card">
     <div class="grid2">
       <div class="subcard">
@@ -341,6 +470,24 @@ _STUDIO_HTML = """<!doctype html>
         <input id="frost_blur" type="range" min="0" max="24" step="2" value="12" oninput="document.getElementById('blurLbl').textContent=this.value+'px'" onchange="saveHwCfg()" />
         <label>透明度 <span id="opacLbl">74%</span></label>
         <input id="frost_opacity" type="range" min="40" max="95" step="2" value="74" oninput="document.getElementById('opacLbl').textContent=this.value+'%'" onchange="saveHwCfg()" />
+        <div class="row" style="margin-top:6px;">
+          <div style="flex:1">
+            <label>帧率适配</label>
+            <select id="fps_mode" onchange="saveHwCfg()">
+              <option value="max">屏幕最大帧率自适应 (推荐)</option>
+              <option value="custom">自定义帧率</option>
+            </select>
+          </div>
+          <div style="flex:1">
+            <label>目标帧率上限 (1-60 FPS)</label>
+            <input id="fps" type="number" min="1" max="60" value="60" onchange="saveHwCfg()" />
+          </div>
+        </div>
+        <div class="row" style="margin-top:8px;justify-content:space-between;">
+          <button id="smoothInterpBtn" class="chip-toggle on" onclick="toggleSmoothInterp()">✓ 原速 60 帧丝滑补帧</button>
+          <button class="btn" onclick="probeHardwareFps()">探测屏幕最大帧率</button>
+        </div>
+        <div id="probeResult" style="font-size:11px;color:var(--muted);margin-top:4px;text-align:right;">—</div>
         <div class="row" style="margin-top:6px;">
           <div style="flex:1">
             <label>方向</label>
@@ -355,10 +502,19 @@ _STUDIO_HTML = """<!doctype html>
             <input id="carousel_interval_s" type="number" min="3" max="120" value="10" onchange="saveHwCfg()" />
           </div>
         </div>
-        <label>天气城市 (空=GPS)</label>
-        <div class="row">
-          <input id="weather_city" placeholder="GPS 自动" style="flex:1;" />
-          <button class="btn primary" onclick="saveHwCfg()">保存</button>
+        <div class="row" style="margin-top:6px;">
+          <div style="flex:1">
+            <label>天气城市 (空=GPS)</label>
+            <input id="weather_city" placeholder="GPS 自动" style="width:100%;" />
+          </div>
+          <div style="flex:1">
+            <label>歌词偏移 (ms)</label>
+            <input id="media_lyrics_offset_ms" type="number" min="-15000" max="15000" step="100" value="0" onchange="saveHwCfg()" />
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px;justify-content:space-between;">
+          <button id="onlineLyricsBtn" class="chip-toggle on" onclick="toggleOnlineLyrics()">✓ 在线匹配同步歌词</button>
+          <button class="btn primary" onclick="saveHwCfg()">保存设置</button>
         </div>
         <div class="row" style="margin-top:12px;justify-content:space-between;">
           <span style="font-size:12px;font-weight:600;">开机静默自启</span>
@@ -395,11 +551,17 @@ _STUDIO_HTML = """<!doctype html>
 document.getElementById('bridgeUrl').value = location.origin + '/frame.jpg';
 let curCfg = {};
 let curLayout = [];
+let curFreeform = [];
+let curScenes = [];
+let curRules = [];
+let curAssets = [];
+let webTemplates = [];
 let widgetCatalog = [];
 let widgetIcons = [];
 let themesLoaded = false;
 let dragPayload = null;
 let selLoc = {colIdx: 1, modIdx: 0};
+let selLayerIdx = 0;
 
 function openTab(id, btn) {
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -407,6 +569,7 @@ function openTab(id, btn) {
   document.getElementById(id).classList.add('active');
   btn.classList.add('active');
   if (id === 'tabThemes' && !themesLoaded) { themesLoaded = true; loadThemes(); }
+  if (id === 'tabScenes') { loadScenesAndContext(); }
 }
 
 async function loadState() {
@@ -414,17 +577,35 @@ async function loadState() {
     const r = await fetch('/api/state');
     const s = await r.json();
     document.getElementById('usbDot').className = 'dot ' + (s.usb_connected ? 'ok' : 'warn');
-    document.getElementById('usbText').textContent = s.usb_connected ? '已连接' : '预览';
+    const pf = s.perf || {};
+    let usbLbl = s.usb_connected ? '已连接' : '预览';
+    if (s.usb_connected && pf.usb_fps) {
+      usbLbl = `已连接 · ${pf.usb_fps} FPS`;
+    } else if (pf.render_fps) {
+      usbLbl = `${usbLbl} · ${pf.render_fps} FPS`;
+    }
+    const usbTxtEl = document.getElementById('usbText');
+    usbTxtEl.textContent = usbLbl;
+    usbTxtEl.parentElement.title = `面板 ${pf.panel_refresh_hz||60}Hz | 目标 ${pf.target_fps||'-'} FPS | USB实测上限 ${pf.usb_max_fps||'-'} FPS | 渲染 ${pf.render_ms||'-'}ms | USB ${pf.usb_ms||'-'}ms (写 ${pf.usb_write_ms||'-'}ms + 回执 ${pf.usb_ack_ms||'-'}ms, ${pf.jpeg_kb||'-'}KB)`;
     if (s.config && !curCfg.theme) {
-      curCfg = s.config;
-      curLayout = JSON.parse(JSON.stringify(curCfg.layout || []));
-      syncFormFromCfg();
-      renderColsBoard();
-      renderWidgetLib();
-      renderInspector();
+      applyConfigToLocal(s.config);
     }
     document.getElementById('demoBtn').textContent = s.demo_mode ? '实况' : '演示';
   } catch (e) {}
+}
+
+function applyConfigToLocal(cfg) {
+  curCfg = cfg;
+  curLayout = JSON.parse(JSON.stringify(curCfg.layout || []));
+  curFreeform = JSON.parse(JSON.stringify(curCfg.freeform_layers || []));
+  curScenes = JSON.parse(JSON.stringify(curCfg.scenes || []));
+  curRules = JSON.parse(JSON.stringify(curCfg.scene_rules || []));
+  syncFormFromCfg();
+  renderHeaderScenes();
+  renderLayoutView();
+  renderWidgetLib();
+  renderInspector();
+  renderScenesTab();
 }
 
 function syncFormFromCfg() {
@@ -435,9 +616,25 @@ function syncFormFromCfg() {
   const op = Math.round((curCfg.frost_opacity ?? 0.74) * 100);
   document.getElementById('frost_opacity').value = op;
   document.getElementById('opacLbl').textContent = op + '%';
+  document.getElementById('fps_mode').value = curCfg.fps_mode || 'max';
+  document.getElementById('fps').value = curCfg.fps ?? 60;
+  document.getElementById('fps').disabled = (curCfg.fps_mode || 'max') === 'max';
+  const smBtn = document.getElementById('smoothInterpBtn');
+  if (smBtn) {
+    const smOn = curCfg.smooth_interpolation !== false;
+    smBtn.className = 'chip-toggle ' + (smOn ? 'on' : '');
+    smBtn.textContent = smOn ? '✓ 原速 60 帧丝滑补帧' : '原生关键帧 (无补帧)';
+  }
   document.getElementById('rotation').value = curCfg.rotation || 'auto';
   document.getElementById('carousel_interval_s').value = curCfg.carousel_interval_s || 10;
   document.getElementById('weather_city').value = curCfg.weather_city || '';
+  document.getElementById('media_lyrics_offset_ms').value = curCfg.media_lyrics_offset_ms ?? 0;
+  const olBtn = document.getElementById('onlineLyricsBtn');
+  if (olBtn) {
+    const on = curCfg.media_lyrics_online !== false;
+    olBtn.className = 'chip-toggle ' + (on ? 'on' : '');
+    olBtn.textContent = on ? '✓ 在线匹配同步歌词' : '仅本地 .lrc 歌词';
+  }
   document.getElementById('petPos').value = curCfg.pet_position || 'agent_br';
   document.getElementById('petAnchor').value = curCfg.pet_anchor || 'br';
   document.getElementById('petScale').value = curCfg.pet_scale || 1.0;
@@ -448,14 +645,207 @@ function syncFormFromCfg() {
     pb.className = 'chip-toggle ' + (pe ? 'on' : '');
     pb.textContent = pe ? '✓ 已开启显示' : '已隐藏 (点击开启)';
   }
+  const bd = curCfg.backdrop || {};
+  document.getElementById('bdType').value = bd.type || 'theme';
+  document.getElementById('bdStyle').value = bd.style || 'city_window';
+  document.getElementById('bdWeather').value = bd.weather_override || 'auto';
+  document.getElementById('bdTime').value = bd.time_override || 'auto';
+  document.getElementById('bdColor').value = bd.color || '#10141E';
+  document.getElementById('bdDim').value = Math.round((bd.dim || 0) * 100);
+  renderAssetOptions(bd.asset_path || '');
+}
+
+function renderHeaderScenes() {
+  const sel = document.getElementById('hdrSceneSel');
+  if (!sel) return;
+  sel.innerHTML = '';
+  curScenes.forEach(sc => {
+    const o = document.createElement('option');
+    o.value = sc.scene_id;
+    o.textContent = sc.name || sc.scene_id;
+    if (sc.scene_id === curCfg.active_scene_id) o.selected = true;
+    sel.appendChild(o);
+  });
+  const lbtn = document.getElementById('sceneLockBtn');
+  if (lbtn) {
+    const locked = Boolean(curCfg.scene_locked);
+    lbtn.className = 'chip-toggle ' + (locked ? 'on' : '');
+    lbtn.textContent = locked ? '🔒 已锁定当前' : '⚡ 自动切换';
+  }
+}
+
+async function activateScene(sid) {
+  const r = await fetch('/api/scenes/activate', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({scene_id: sid})});
+  const d = await r.json();
+  if (d.config) applyConfigToLocal(d.config);
+}
+async function toggleSceneLock() {
+  await patchConfig({scene_locked: !curCfg.scene_locked});
+  renderHeaderScenes();
+}
+
+function renderLayoutView() {
+  const isFf = curCfg.layout_mode === 'freeform';
+  document.getElementById('modeColBtn').className = 'chip-toggle ' + (!isFf ? 'on' : '');
+  document.getElementById('modeFfBtn').className = 'chip-toggle ' + (isFf ? 'on' : '');
+  document.getElementById('colPresetBtns').style.display = isFf ? 'none' : 'flex';
+  document.getElementById('targetColWrap').style.display = isFf ? 'none' : 'flex';
+  document.getElementById('colsBoard').style.display = isFf ? 'none' : 'flex';
+  document.getElementById('freeformWrap').style.display = isFf ? 'block' : 'none';
+  if (isFf) renderFreeformCanvas(); else renderColsBoard();
+}
+
+async function setLayoutMode(mode) {
+  if (mode === 'freeform' && (!curFreeform || !curFreeform.length)) {
+    await convertToFreeform();
+    return;
+  }
+  await patchConfig({layout_mode: mode});
+  renderLayoutView();
+  renderInspector();
+}
+
+async function convertToFreeform() {
+  const r = await fetch('/api/scenes/convert-freeform', {method:'POST'});
+  const d = await r.json();
+  if (d.config) {
+    applyConfigToLocal(d.config);
+    selLayerIdx = 0;
+    renderInspector();
+  }
+}
+
+async function saveBackdrop() {
+  const backdrop = {
+    type: document.getElementById('bdType').value,
+    style: document.getElementById('bdStyle').value,
+    weather_override: document.getElementById('bdWeather').value,
+    time_override: document.getElementById('bdTime').value,
+    color: document.getElementById('bdColor').value,
+    asset_path: document.getElementById('bdAsset').value,
+    dim: Number(document.getElementById('bdDim').value) / 100.0,
+  };
+  await patchConfig({backdrop});
+}
+
+async function loadAssets() {
+  try {
+    const r = await fetch('/api/assets');
+    const d = await r.json();
+    curAssets = d.assets || [];
+    renderAssetOptions((curCfg.backdrop || {}).asset_path || '');
+  } catch (e) {}
+}
+
+function renderAssetOptions(selectedVal) {
+  const sel = document.getElementById('bdAsset');
+  if (!sel) return;
+  sel.innerHTML = '<option value="">(选择素材)</option>';
+  curAssets.forEach(a => {
+    const o = document.createElement('option');
+    o.value = a.filename;
+    o.textContent = a.filename;
+    if (a.filename === selectedVal) o.selected = true;
+    sel.appendChild(o);
+  });
+}
+
+async function uploadFileBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const b64 = String(reader.result).split(',')[1];
+        const r = await fetch('/api/assets/upload', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename: file.name, data_b64: b64})});
+        resolve(await r.json());
+      } catch (e) { reject(e); }
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadBackdropAsset() {
+  const inp = document.getElementById('bdUploadFile');
+  if (!inp.files.length) return;
+  const res = await uploadFileBase64(inp.files[0]);
+  if (res.ok) {
+    await loadAssets();
+    document.getElementById('bdType').value = 'media_file';
+    document.getElementById('bdAsset').value = res.filename;
+    await saveBackdrop();
+  }
+}
+
+function renderFreeformCanvas() {
+  const dom = document.getElementById('ffLayersDom');
+  const stage = document.getElementById('ffStage');
+  if (!dom || !stage) return;
+  dom.innerHTML = '';
+  const sw = stage.clientWidth || 960;
+  const sh = stage.clientHeight || 231;
+  const sx = sw / 1920.0;
+  const sy = sh / 462.0;
+
+  curFreeform.forEach((ly, idx) => {
+    const meta = widgetCatalog.find(w => w.widget_type === ly.type);
+    const box = document.createElement('div');
+    box.className = 'ff-layer' + (idx === selLayerIdx ? ' selected' : '');
+    box.style.left = Math.round((ly.x || 0) * sx) + 'px';
+    box.style.top = Math.round((ly.y || 0) * sy) + 'px';
+    box.style.width = Math.round((ly.w || 320) * sx) + 'px';
+    box.style.height = Math.round((ly.h || 180) * sy) + 'px';
+    box.style.zIndex = String((ly.z || 1) + 2);
+    box.innerHTML = `<span>${ly.label || (meta ? meta.name : ly.type)} · z${ly.z || 1}</span><div class="ff-resize"></div>`;
+
+    box.onmousedown = (e) => {
+      e.stopPropagation();
+      selLayerIdx = idx;
+      const isRes = e.target.classList.contains('ff-resize');
+      const startX = e.clientX, startY = e.clientY;
+      const origX = ly.x || 0, origY = ly.y || 0, origW = ly.w || 320, origH = ly.h || 180;
+      const curSw = stage.clientWidth || 960, curSh = stage.clientHeight || 231;
+
+      function onMove(ev) {
+        const dx = (ev.clientX - startX) * (1920.0 / curSw);
+        const dy = (ev.clientY - startY) * (462.0 / curSh);
+        const snap = v => Math.round(v / 8) * 8;
+        if (isRes) {
+          ly.w = Math.max(80, Math.min(1920 - origX, snap(origW + dx)));
+          ly.h = Math.max(48, Math.min(462 - origY, snap(origH + dy)));
+        } else {
+          ly.x = Math.max(0, Math.min(1920 - origW, snap(origX + dx)));
+          ly.y = Math.max(0, Math.min(462 - origH, snap(origY + dy)));
+        }
+        box.style.left = Math.round(ly.x * curSw / 1920.0) + 'px';
+        box.style.top = Math.round(ly.y * curSh / 462.0) + 'px';
+        box.style.width = Math.round(ly.w * curSw / 1920.0) + 'px';
+        box.style.height = Math.round(ly.h * curSh / 462.0) + 'px';
+      }
+      function onUp() {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        renderFreeformCanvas();
+        renderInspector();
+        saveLayout();
+      }
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    };
+    dom.appendChild(box);
+  });
 }
 
 async function loadWidgetsAndIcons() {
-  const [wr, ir] = await Promise.all([fetch('/api/widgets'), fetch('/api/widget-icons')]);
+  const [wr, ir, tr] = await Promise.all([
+    fetch('/api/widgets'),
+    fetch('/api/widget-icons'),
+    fetch('/api/web-widget-templates'),
+  ]);
   widgetCatalog = (await wr.json()).widgets || [];
   widgetIcons = (await ir.json()).icons || [];
+  webTemplates = (await tr.json()).templates || [];
   renderWidgetLib();
-  renderColsBoard();
+  renderLayoutView();
   renderInspector();
 }
 
@@ -473,10 +863,36 @@ function renderWidgetLib() {
       e.dataTransfer.effectAllowed = 'copy';
       e.dataTransfer.setData('text/plain', w.widget_type);
     };
-    tile.onclick = () => addWidgetToCol(Number(document.getElementById('targetColSel').value || 0), w.widget_type, w.name);
+    tile.onclick = () => {
+      if (curCfg.layout_mode === 'freeform') {
+        addFreeformLayer(w.widget_type, w.name);
+      } else {
+        addWidgetToCol(Number(document.getElementById('targetColSel').value || 0), w.widget_type, w.name);
+      }
+    };
     tile.innerHTML = `<img src="/api/widget-preview/${encodeURIComponent(w.widget_type)}.jpg?theme=${th}" loading="lazy" alt="${w.name}" /><span>${w.name}</span>`;
     lib.appendChild(tile);
   });
+}
+
+function addFreeformLayer(wtype, title) {
+  const maxZ = curFreeform.reduce((m, l) => Math.max(m, l.z || 1), 1);
+  const w = (wtype === 'media_stage' || wtype === 'agent_stage') ? 760 : 380;
+  const h = (wtype === 'audio_spectrum' || wtype === 'lyrics_bar' || wtype === 'transit_line_bar') ? 140 : 220;
+  curFreeform.push({
+    id: 'ly_' + Date.now(),
+    type: wtype,
+    x: 40 + (curFreeform.length * 24) % 600,
+    y: 40 + (curFreeform.length * 20) % 160,
+    w, h, z: maxZ + 1,
+    opacity: 1.0,
+    borderless: false,
+    opts: {},
+  });
+  selLayerIdx = curFreeform.length - 1;
+  renderFreeformCanvas();
+  renderInspector();
+  saveLayout();
 }
 
 function renderColsBoard() {
@@ -570,12 +986,39 @@ function renderColsBoard() {
   if (Number(prevSel) < curLayout.length) sel.value = prevSel;
 }
 
+function getSelectedMod() {
+  if (curCfg.layout_mode === 'freeform') {
+    return curFreeform[selLayerIdx] || null;
+  }
+  const col = curLayout[selLoc.colIdx];
+  return col && col.modules ? col.modules[selLoc.modIdx] : null;
+}
+
 function renderInspector() {
   const ins = document.getElementById('modInspector');
-  const col = curLayout[selLoc.colIdx];
-  const mod = col && col.modules ? col.modules[selLoc.modIdx] : null;
+  const mod = getSelectedMod();
   if (!mod) { ins.className = 'inspector'; ins.innerHTML = ''; return; }
   ins.className = 'inspector open';
+
+  const ffBar = (curCfg.layout_mode === 'freeform') ? `
+    <div class="row" style="justify-content:space-between;padding-bottom:8px;margin-bottom:8px;border-bottom:1px solid var(--line);">
+      <div class="row">
+        <b>图层几何</b>
+        <span style="font-size:12px;color:var(--muted);">X</span><input type="number" value="${mod.x||0}" style="width:68px;padding:3px 6px;" onchange="updateSelectedMod({x:Number(this.value)})" />
+        <span style="font-size:12px;color:var(--muted);">Y</span><input type="number" value="${mod.y||0}" style="width:68px;padding:3px 6px;" onchange="updateSelectedMod({y:Number(this.value)})" />
+        <span style="font-size:12px;color:var(--muted);">W</span><input type="number" value="${mod.w||320}" style="width:68px;padding:3px 6px;" onchange="updateSelectedMod({w:Number(this.value)})" />
+        <span style="font-size:12px;color:var(--muted);">H</span><input type="number" value="${mod.h||180}" style="width:68px;padding:3px 6px;" onchange="updateSelectedMod({h:Number(this.value)})" />
+        <span style="font-size:12px;color:var(--muted);">透明</span><input type="range" min="0" max="100" value="${Math.round((mod.opacity ?? 1)*100)}" style="width:72px;" onchange="updateSelectedMod({opacity:this.value/100})" />
+      </div>
+      <div class="row">
+        <button class="chip-toggle ${mod.borderless?'on':''}" onclick="updateSelectedMod({borderless:${!mod.borderless}})">无边框</button>
+        <button class="btn" onclick="updateSelectedMod({z:(getSelectedMod().z||1)+1})">上移 Z+</button>
+        <button class="btn" onclick="updateSelectedMod({z:Math.max(1,(getSelectedMod().z||1)-1)})">下移 Z-</button>
+        <button class="btn" onclick="duplicateSelectedLayer()">复制</button>
+        <button class="btn" onclick="removeSelectedLayer()">删除</button>
+      </div>
+    </div>
+  ` : '';
 
   if (mod.type === 'agent_stage') {
     const ad = curCfg.agent_display || {};
@@ -584,7 +1027,7 @@ function renderInspector() {
       ['show_chat_title', '对话任务'], ['show_status_phrase', '状态短语'], ['show_status_badge', '状态胶囊'],
       ['show_prompt', '动作摘要'], ['show_recent_steps', '最近进度'], ['show_elapsed', '时长'], ['show_step', 'Step'],
     ];
-    ins.innerHTML = `
+    ins.innerHTML = ffBar + `
       <div class="row" style="justify-content:space-between;margin-bottom:8px;">
         <b>智能体显示控制</b>
         <div class="row">
@@ -611,14 +1054,13 @@ function renderInspector() {
       ['show_agent_badge', '智能体标'], ['show_project', '项目名'], ['show_model', '当前模型'],
       ['show_step', '工作 Step'], ['show_quota_5h', '5小时'], ['show_quota_7d', '本周7天'], ['show_reset_time', '重置时间'],
     ];
-    ins.innerHTML = `
+    ins.innerHTML = ffBar + `
       <div style="margin-bottom:8px;"><b>Board 显示控制</b></div>
       <div class="row">${toggles.map(([k, lbl]) => `<button class="chip-toggle ${bd[k]!==false?'on':''}" onclick="toggleBoardKey('${k}')">${lbl}</button>`).join('')}</div>
     `;
     return;
   }
 
-  // Schema-Driven Per-Widget Inspector (every widget renders its own real toggles, styles, fields & icon!)
   const meta = widgetCatalog.find(w => w.widget_type === mod.type) || {};
   const schema = meta.schema || {supports_icon: true, styles: [], toggles: [], fields: []};
   const opts = mod.opts || {};
@@ -646,9 +1088,27 @@ function renderInspector() {
     if (ftype === 'select') {
       return `<div class="row" style="gap:4px;"><span style="font-size:12px;color:var(--muted);">${fl}</span><select onchange="updateModOpt('${fk}', this.value)" style="padding:4px 8px;width:auto;">${(fextra||[]).map(([ov, ol]) => `<option value="${ov}" ${String(curVal)===String(ov)?'selected':''}>${ol}</option>`).join('')}</select></div>`;
     }
-    const minAttr = (fextra && fextra.min !== undefined) ? `min="${fextra.min}" max="${fextra.max}"` : '';
-    return `<div class="row" style="gap:4px;"><span style="font-size:12px;color:var(--muted);">${fl}</span><input type="${ftype}" ${minAttr} value="${curVal ?? ''}" placeholder="${fdef ?? ''}" style="width:92px;padding:4px 7px;" onchange="updateModOpt('${fk}', this.value)" /></div>`;
+    const minAttr = (fextra && fextra.min !== undefined) ? `min="${fextra.min}" max="${fextra.max}" step="any"` : '';
+    return `<div class="row" style="gap:4px;"><span style="font-size:12px;color:var(--muted);">${fl}</span><input type="${ftype}" ${minAttr} value="${String(curVal ?? '').replace(/"/g,'&quot;')}" placeholder="${fdef ?? ''}" style="width:110px;padding:4px 7px;" onchange="updateModOpt('${fk}', this.value)" /></div>`;
   }).join('') : '';
+
+  const webHtmlBox = (mod.type === 'web_widget') ? `
+    <div style="margin-top:8px;">
+      <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+        <span style="font-size:12px;color:var(--muted);">自定义 HTML / CSS / JS（自动注入 <code>window.TROFEO_STATE</code>）</span>
+        <button class="btn" style="padding:3px 9px;font-size:12px;" onclick="fillHtmlFromTemplate()">载入选中模板代码</button>
+      </div>
+      <textarea id="webHtmlCode" rows="4" style="width:100%;font-family:Consolas,monospace;font-size:12px;" placeholder="<html>...</html>">${String(opts.html || '').replace(/</g,'&lt;')}</textarea>
+      <button class="btn primary" style="margin-top:4px;padding:4px 12px;" onclick="updateModOpt('mode','html');updateModOpt('html', document.getElementById('webHtmlCode').value)">保存并应用 HTML</button>
+    </div>
+  ` : '';
+
+  const stickerUploadBox = (mod.type === 'image_sticker') ? `
+    <div class="row" style="margin-top:8px;">
+      <span style="font-size:12px;color:var(--muted);">上传贴纸 (PNG/GIF/WebP)</span>
+      <input id="stickerUploadInp" type="file" accept=".png,.webp,.gif,.jpg" onchange="uploadStickerAsset()" style="padding:3px;" />
+    </div>
+  ` : '';
 
   const petBarHtml = (mod.type === 'pet_companion') ? `
     <div class="row" style="gap:6px;">
@@ -664,19 +1124,64 @@ function renderInspector() {
     </div>
   ` : '';
 
-  ins.innerHTML = `
+  ins.innerHTML = ffBar + `
     <div class="row" style="justify-content:space-between;">
       ${stylesHtml}
       <div class="row">${petBarHtml}${fieldsHtml}${titleInputHtml}</div>
     </div>
     ${togglesHtml}
+    ${webHtmlBox}
+    ${stickerUploadBox}
     ${iconPickerHtml}
   `;
 }
 
+function fillHtmlFromTemplate() {
+  const mod = getSelectedMod();
+  if (!mod) return;
+  const tplId = (mod.opts && mod.opts.template) || 'neon_clock';
+  const tpl = webTemplates.find(t => t.id === tplId) || webTemplates[0];
+  if (tpl && document.getElementById('webHtmlCode')) {
+    document.getElementById('webHtmlCode').value = tpl.html;
+  }
+}
+
+async function uploadStickerAsset() {
+  const inp = document.getElementById('stickerUploadInp');
+  if (!inp || !inp.files.length) return;
+  const res = await uploadFileBase64(inp.files[0]);
+  if (res.ok) {
+    await loadAssets();
+    await updateModOpt('asset_path', res.filename);
+    renderInspector();
+  }
+}
+
+function duplicateSelectedLayer() {
+  const mod = getSelectedMod();
+  if (!mod) return;
+  const copy = JSON.parse(JSON.stringify(mod));
+  copy.id = 'ly_' + Date.now();
+  copy.x = Math.min(1840, (copy.x || 0) + 24);
+  copy.y = Math.min(410, (copy.y || 0) + 20);
+  copy.z = (copy.z || 1) + 1;
+  curFreeform.push(copy);
+  selLayerIdx = curFreeform.length - 1;
+  renderFreeformCanvas();
+  renderInspector();
+  saveLayout();
+}
+function removeSelectedLayer() {
+  if (curFreeform.length <= 1) return;
+  curFreeform.splice(selLayerIdx, 1);
+  selLayerIdx = Math.max(0, selLayerIdx - 1);
+  renderFreeformCanvas();
+  renderInspector();
+  saveLayout();
+}
+
 async function toggleModOpt(key, defVal) {
-  const col = curLayout[selLoc.colIdx];
-  const mod = col && col.modules ? col.modules[selLoc.modIdx] : null;
+  const mod = getSelectedMod();
   if (!mod) return;
   if (!mod.opts) mod.opts = {};
   const cur = (mod.opts[key] !== undefined) ? Boolean(mod.opts[key]) : Boolean(defVal);
@@ -685,13 +1190,11 @@ async function toggleModOpt(key, defVal) {
   await saveLayout();
 }
 async function updateModOpt(key, val) {
-  const col = curLayout[selLoc.colIdx];
-  const mod = col && col.modules ? col.modules[selLoc.modIdx] : null;
+  const mod = getSelectedMod();
   if (!mod) return;
   if (!mod.opts) mod.opts = {};
   mod.opts[key] = val;
   await saveLayout();
-}
 }
 
 async function patchAgentDisplay(patch) {
@@ -711,11 +1214,10 @@ async function toggleBoardKey(k) {
   await patchBoardDisplay({[k]: !cur});
 }
 async function updateSelectedMod(patch) {
-  const col = curLayout[selLoc.colIdx];
-  const mod = col && col.modules ? col.modules[selLoc.modIdx] : null;
+  const mod = getSelectedMod();
   if (!mod) return;
   Object.assign(mod, patch);
-  renderColsBoard();
+  renderLayoutView();
   renderInspector();
   await saveLayout();
 }
@@ -749,13 +1251,164 @@ async function applyPreset(pid) {
   const r = await fetch('/api/preset/' + encodeURIComponent(pid), {method: 'POST'});
   const d = await r.json();
   if (d.config) {
-    curCfg = d.config;
-    curLayout = JSON.parse(JSON.stringify(curCfg.layout));
+    applyConfigToLocal(d.config);
     selLoc = {colIdx: 0, modIdx: 0};
     renderColsBoard(); renderInspector();
   }
 }
-async function saveLayout() { await patchConfig({layout: curLayout}); }
+async function saveLayout() {
+  if (curCfg.layout_mode === 'freeform') {
+    await patchConfig({freeform_layers: curFreeform});
+  } else {
+    await patchConfig({layout: curLayout});
+  }
+}
+
+/* Scenes & Rules Tab */
+async function loadScenesAndContext() {
+  try {
+    const [sr, cr] = await Promise.all([fetch('/api/scenes'), fetch('/api/context')]);
+    const sd = await sr.json();
+    const cd = await cr.json();
+    curScenes = sd.scenes || curScenes;
+    curRules = sd.scene_rules || curRules;
+    renderScenesTab();
+    document.getElementById('ctxSceneLbl').textContent = cd.effective_scene_name || cd.effective_scene_id || '—';
+    document.getElementById('ctxReasonLbl').textContent = cd.scene_reason || 'manual';
+    const ctx = cd.context || {};
+    document.getElementById('ctxProcLbl').textContent = (ctx.fg_process || '—') + (ctx.is_fullscreen ? ' [全屏]' : '');
+    document.getElementById('ctxIdleLbl').textContent = Math.round(ctx.idle_s || 0) + 's';
+    const med = cd.media || {};
+    document.getElementById('ctxMediaLbl').textContent = med.is_playing ? (med.title || '播放中') : '未播放';
+    document.getElementById('ctxAudioLbl').textContent = cd.audio_backend || 'init';
+  } catch (e) {}
+}
+
+function renderScenesTab() {
+  const grid = document.getElementById('scenesGrid');
+  if (grid) {
+    grid.innerHTML = '';
+    curScenes.forEach((sc, si) => {
+      const card = document.createElement('div');
+      card.className = 'sc-card' + (sc.scene_id === curCfg.active_scene_id ? ' active' : '');
+      card.onclick = (e) => { if (e.target.tagName === 'INPUT' || e.target.tagName === 'BUTTON') return; activateScene(sc.scene_id); };
+      card.innerHTML = `
+        <div class="row" style="justify-content:space-between;">
+          <input value="${sc.name || sc.scene_id}" style="width:130px;font-weight:700;padding:3px 6px;" onchange="curScenes[${si}].name=this.value;saveScenesAndRules()" />
+          ${curScenes.length > 1 ? `<button class="btn" style="padding:2px 6px;font-size:11px;" onclick="deleteScene(${si})">✕</button>` : ''}
+        </div>
+        <div class="row" style="margin-top:8px;font-size:12px;color:var(--muted);justify-content:space-between;">
+          <span>${sc.layout_mode==='freeform'?'自由画布':'分栏'} · ${sc.theme}</span>
+          <span>FPS <input type="number" min="1" max="60" value="${sc.target_fps||60}" style="width:46px;padding:2px 4px;" onchange="curScenes[${si}].target_fps=Number(this.value);saveScenesAndRules()" /></span>
+        </div>`;
+      grid.appendChild(card);
+    });
+  }
+
+  const autoBtn = document.getElementById('autoRuleToggle');
+  if (autoBtn) {
+    const on = curCfg.auto_scene_enabled !== false;
+    autoBtn.className = 'chip-toggle ' + (on ? 'on' : '');
+    autoBtn.textContent = on ? '✓ 已开启自动规则' : '已关闭自动规则';
+  }
+  const ubBtn = document.getElementById('urgentBannerToggle');
+  if (ubBtn) {
+    const on = curCfg.urgent_banner_enabled !== false;
+    ubBtn.className = 'chip-toggle ' + (on ? 'on' : '');
+    ubBtn.textContent = on ? '✓ AI紧急事件5秒顶部横幅' : '已关闭顶部横幅';
+  }
+
+  const rList = document.getElementById('rulesList');
+  if (rList) {
+    rList.innerHTML = '';
+    const matchTypes = [
+      ['process', '前台进程名'], ['title', '窗口标题关键词'], ['fullscreen', '全屏应用/游戏'],
+      ['media_playing', '音乐播放中'], ['idle', '键鼠闲置秒数'], ['weather', '天气图标 (rain/snow)'], ['time_range', '时段 (HH:MM-HH:MM)'],
+    ];
+    curRules.forEach((r, ri) => {
+      const row = document.createElement('div');
+      row.className = 'rule-row';
+      row.innerHTML = `
+        <button class="chip-toggle ${r.enabled?'on':''}" onclick="curRules[${ri}].enabled=!curRules[${ri}].enabled;renderScenesTab();saveScenesAndRules()">${r.enabled?'启用':'停用'}</button>
+        <input value="${r.name||''}" placeholder="规则名" style="width:140px;" onchange="curRules[${ri}].name=this.value" />
+        <select onchange="curRules[${ri}].match_type=this.value">
+          ${matchTypes.map(([k, lbl]) => `<option value="${k}" ${r.match_type===k?'selected':''}>${lbl}</option>`).join('')}
+        </select>
+        <input value="${r.value||''}" placeholder="匹配值 (逗号分隔 / 秒数)" style="flex:1;min-width:140px;" onchange="curRules[${ri}].value=this.value" />
+        <span style="font-size:12px;color:var(--muted);">→</span>
+        <select onchange="curRules[${ri}].target_scene_id=this.value">
+          ${curScenes.map(sc => `<option value="${sc.scene_id}" ${r.target_scene_id===sc.scene_id?'selected':''}>${sc.name||sc.scene_id}</option>`).join('')}
+        </select>
+        <span style="font-size:12px;color:var(--muted);">防抖s</span>
+        <input type="number" min="0" max="30" step="0.5" value="${r.debounce_s ?? 2}" style="width:58px;" onchange="curRules[${ri}].debounce_s=Number(this.value)" />
+        <button class="btn" onclick="moveRule(${ri},-1)">↑</button>
+        <button class="btn" onclick="moveRule(${ri},1)">↓</button>
+        <button class="btn" onclick="curRules.splice(${ri},1);renderScenesTab();saveScenesAndRules()">✕</button>
+      `;
+      rList.appendChild(row);
+    });
+  }
+}
+
+function createNewScene() {
+  const sid = 'scene_' + Date.now();
+  curScenes.push({
+    scene_id: sid, name: '新自定义场景', theme: curCfg.theme || 'cement_frost',
+    layout_mode: 'freeform', layout: JSON.parse(JSON.stringify(curLayout)),
+    freeform_layers: [{id: 'ly_' + Date.now(), type: 'clock_date', x: 36, y: 36, w: 380, h: 180, z: 1, opacity: 0.88, borderless: false}],
+    backdrop: {type: 'theme', style: 'city_window', weather_override: 'auto', time_override: 'auto', asset_path: '', color: '#10141E', dim: 0},
+    frost_blur: 12, frost_opacity: 0.74, pet_enabled: true, pet_id: curCfg.pet_id || 'default_futaba',
+    pet_position: 'agent_br', pet_anchor: 'br', pet_scale: 1.0, target_fps: 60,
+  });
+  saveScenesAndRules().then(() => activateScene(sid));
+}
+function duplicateActiveScene() {
+  const cur = curScenes.find(s => s.scene_id === curCfg.active_scene_id) || curScenes[0];
+  if (!cur) return;
+  const copy = JSON.parse(JSON.stringify(cur));
+  copy.scene_id = 'scene_' + Date.now();
+  copy.name = (copy.name || '场景') + ' 副本';
+  curScenes.push(copy);
+  saveScenesAndRules().then(() => activateScene(copy.scene_id));
+}
+function deleteScene(idx) {
+  if (curScenes.length <= 1) return;
+  const removed = curScenes.splice(idx, 1)[0];
+  const nextId = (removed.scene_id === curCfg.active_scene_id) ? curScenes[0].scene_id : curCfg.active_scene_id;
+  saveScenesAndRules().then(() => activateScene(nextId));
+}
+function addRule() {
+  curRules.push({
+    rule_id: 'rule_' + Date.now(), name: '新切换规则', enabled: true,
+    match_type: 'process', value: 'notepad.exe', target_scene_id: (curScenes[0] || {}).scene_id || 'default_work', debounce_s: 2.0,
+  });
+  renderScenesTab();
+}
+function moveRule(idx, delta) {
+  const ni = idx + delta;
+  if (ni < 0 || ni >= curRules.length) return;
+  const item = curRules.splice(idx, 1)[0];
+  curRules.splice(ni, 0, item);
+  renderScenesTab();
+  saveScenesAndRules();
+}
+async function toggleAutoScene() {
+  await patchConfig({auto_scene_enabled: !(curCfg.auto_scene_enabled !== false)});
+  renderScenesTab();
+}
+async function toggleUrgentBanner() {
+  await patchConfig({urgent_banner_enabled: !(curCfg.urgent_banner_enabled !== false)});
+  renderScenesTab();
+}
+async function saveScenesAndRules() {
+  const r = await fetch('/api/scenes', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({scenes: curScenes, scene_rules: curRules})});
+  const d = await r.json();
+  if (d.config) {
+    curCfg = d.config;
+    renderHeaderScenes();
+    renderScenesTab();
+  }
+}
 
 async function loadThemes() {
   const r = await fetch('/api/themes');
@@ -846,21 +1499,52 @@ async function uploadPetFile() {
   reader.readAsDataURL(f);
 }
 
+async function toggleOnlineLyrics() {
+  await patchConfig({media_lyrics_online: !(curCfg.media_lyrics_online !== false)});
+  syncFormFromCfg();
+}
+async function toggleSmoothInterp() {
+  await patchConfig({smooth_interpolation: !(curCfg.smooth_interpolation !== false)});
+  syncFormFromCfg();
+}
 async function saveHwCfg() {
+  const mode = document.getElementById('fps_mode').value;
+  document.getElementById('fps').disabled = (mode === 'max');
   await patchConfig({
     brightness: Number(document.getElementById('brightness').value),
     frost_blur: Number(document.getElementById('frost_blur').value),
     frost_opacity: Number(document.getElementById('frost_opacity').value) / 100.0,
+    fps_mode: mode,
+    fps: Number(document.getElementById('fps').value || 60),
     rotation: document.getElementById('rotation').value,
     carousel_interval_s: Number(document.getElementById('carousel_interval_s').value),
     weather_city: document.getElementById('weather_city').value.trim(),
+    media_lyrics_offset_ms: Number(document.getElementById('media_lyrics_offset_ms').value || 0),
   });
+}
+async function probeHardwareFps() {
+  const el = document.getElementById('probeResult');
+  el.textContent = '正在实测 USB 屏幕硬件最大帧率...';
+  try {
+    const r = await fetch('/api/probe-fps', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const d = await r.json();
+    if (d.ok) {
+      el.textContent = `面板 ${d.panel_refresh_hz}Hz · 实测上限 ${d.recommended_max_fps} FPS (推荐 Q${d.recommended_quality})`;
+    } else {
+      el.textContent = d.error || '探测失败';
+    }
+  } catch (e) {
+    el.textContent = '探测请求失败';
+  }
 }
 
 async function patchConfig(patch) {
   const r = await fetch('/api/config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(patch)});
   const d = await r.json();
-  if (d.config) curCfg = d.config;
+  if (d.config) {
+    curCfg = d.config;
+    curScenes = JSON.parse(JSON.stringify(curCfg.scenes || curScenes));
+  }
 }
 
 async function refreshAutostart() {
@@ -906,9 +1590,33 @@ async function pushTestAgent() {
   });
 }
 
-setInterval(() => { document.getElementById('preview').src = '/frame.jpg?t=' + Date.now(); }, 700);
-setInterval(loadState, 1500);
-loadWidgetsAndIcons(); loadState(); loadPets(); refreshAutostart(); loadAgentsSelect();
+let _previewTimer = null;
+function refreshPreviewFrame() {
+  if (document.visibilityState === 'hidden') {
+    _previewTimer = setTimeout(refreshPreviewFrame, 500);
+    return;
+  }
+  const ts = '?t=' + Date.now();
+  const pv = document.getElementById('preview');
+  const u = document.getElementById('ffUnderlay');
+  let settled = false;
+  const next = (delayMs) => {
+    if (settled) return;
+    settled = true;
+    _previewTimer = setTimeout(refreshPreviewFrame, delayMs);
+  };
+  pv.onload = () => next(33);
+  pv.onerror = () => next(800);
+  pv.src = '/frame.jpg' + ts;
+  if (u && curCfg.layout_mode === 'freeform') u.src = '/frame.jpg' + ts;
+  setTimeout(() => next(33), 1500);
+}
+refreshPreviewFrame();
+setInterval(() => {
+  loadState();
+  if (document.getElementById('tabScenes').classList.contains('active')) loadScenesAndContext();
+}, 1400);
+loadWidgetsAndIcons(); loadState(); loadPets(); loadAssets(); refreshAutostart(); loadAgentsSelect();
 </script>
 </body>
 </html>
@@ -975,12 +1683,18 @@ def start_web_server(
     aggregator: AgentAggregator,
     pet_engine: Optional[PetEngine] = None,
     on_config_updated: Optional[Callable[[], None]] = None,
+    on_probe_fps: Optional[Callable[[], dict[str, Any]]] = None,
+    media_audio: Optional[Any] = None,
+    context_watcher: Optional[Any] = None,
+    web_widget_engine: Optional[Any] = None,
 ) -> ThreadingHTTPServer:
     """Create and start the background ThreadingHTTPServer."""
     pe = pet_engine or PetEngine()
     theme_preview_cache: dict[str, bytes] = {}
     widget_preview_cache: dict[tuple[str, str], bytes] = {}
     icon_png_cache: dict[str, bytes] = {}
+    assets_user_dir = get_app_data_dir() / "assets_user"
+    assets_user_dir.mkdir(parents=True, exist_ok=True)
 
     def _render_theme_thumb(theme_id: str) -> bytes:
         if theme_id in theme_preview_cache:
@@ -1043,7 +1757,7 @@ def start_web_server(
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
                 return {}
-            raw = self.rfile.read(min(length, 15_000_000))
+            raw = self.rfile.read(min(length, 40_000_000))
             data = json.loads(raw.decode("utf-8"))
             return data if isinstance(data, dict) else {}
 
@@ -1060,6 +1774,30 @@ def start_web_server(
                     self._send_bytes(HTTPStatus.SERVICE_UNAVAILABLE, "text/plain", b"Rendering")
                 else:
                     self._send_bytes(HTTPStatus.OK, "image/jpeg", jpg)
+            elif path == "/stream.mjpg":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store, max-age=0")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                last_seq = -1
+                try:
+                    while True:
+                        t_s = time.perf_counter()
+                        last_seq, jpg = frame_buffer.wait_for_jpeg(last_seq, timeout=1.0)
+                        if jpg:
+                            hdr = (
+                                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                + str(len(jpg)).encode("ascii")
+                                + b"\r\n\r\n"
+                            )
+                            self.wfile.write(hdr + jpg + b"\r\n")
+                            self.wfile.flush()
+                        dt_s = time.perf_counter() - t_s
+                        if dt_s < 0.016:
+                            time.sleep(0.016 - dt_s)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
             elif path == "/frame.png":
                 png = frame_buffer.get_png()
                 if not png:
@@ -1070,6 +1808,66 @@ def start_web_server(
                 state = frame_buffer.get_snapshot_dict()
                 state["config"] = config_mgr.to_dict()
                 self._send_json(HTTPStatus.OK, state)
+            elif path == "/api/context":
+                snap = frame_buffer.get_snapshot_dict()
+                ctx_d = context_watcher.get() if context_watcher else snap.get("context", {})
+                med_d = media_audio.get() if media_audio else snap.get("media", {})
+                if isinstance(med_d, dict):
+                    med_d = {k: v for k, v in med_d.items() if k not in ("bars", "peaks")}
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "context": ctx_d,
+                        "media": med_d,
+                        "effective_scene_id": snap.get("effective_scene_id", config_mgr.get().active_scene_id),
+                        "effective_scene_name": snap.get("effective_scene_name", ""),
+                        "matched_rule_id": snap.get("matched_rule_id"),
+                        "scene_reason": snap.get("scene_reason", "manual"),
+                        "audio_backend": (med_d or {}).get("audio_backend", snap.get("audio_backend", "init")),
+                    },
+                )
+            elif path == "/api/scenes":
+                cfg = config_mgr.get()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "active_scene_id": cfg.active_scene_id,
+                        "auto_scene_enabled": cfg.auto_scene_enabled,
+                        "scene_locked": cfg.scene_locked,
+                        "scenes": cfg.scenes,
+                        "scene_rules": cfg.scene_rules,
+                    },
+                )
+            elif path == "/api/assets":
+                files = []
+                if assets_user_dir.exists():
+                    for fp in sorted(assets_user_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+                        if fp.is_file():
+                            files.append({"filename": fp.name, "size": fp.stat().st_size})
+                self._send_json(HTTPStatus.OK, {"assets": files})
+            elif path == "/api/web-widget-templates":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "templates": [
+                            {"id": k, "name": v["name"], "html": v["html"]}
+                            for k, v in WEB_WIDGET_TEMPLATES.items()
+                        ]
+                    },
+                )
+            elif path.startswith("/api/web-widget-page/"):
+                wid = unquote(path[len("/api/web-widget-page/") :])
+                sp = web_widget_engine.get_inline_spec(wid) if web_widget_engine else None
+                html_out = ""
+                if sp:
+                    if sp.get("mode") == "html" and sp.get("html"):
+                        html_out = str(sp["html"])
+                    else:
+                        tpl = WEB_WIDGET_TEMPLATES.get(str(sp.get("template") or "neon_clock"))
+                        html_out = tpl["html"] if tpl else WEB_WIDGET_TEMPLATES["neon_clock"]["html"]
+                else:
+                    html_out = WEB_WIDGET_TEMPLATES["neon_clock"]["html"]
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_out.encode("utf-8"))
             elif path == "/api/export-config":
                 self._send_json(HTTPStatus.OK, config_mgr.to_dict())
             elif path == "/api/widgets":
@@ -1140,10 +1938,48 @@ def start_web_server(
                     preset = LAYOUT_PRESETS.get(pid)
                     if not preset:
                         raise ValueError("unknown preset")
-                    config_mgr.update({"layout": preset["layout"]})
+                    config_mgr.update({"layout": preset["layout"], "layout_mode": "columns"})
                     if on_config_updated:
                         on_config_updated()
                     self._send_json(HTTPStatus.OK, {"ok": True, "config": config_mgr.to_dict()})
+                elif path == "/api/scenes":
+                    body = self._read_json()
+                    patch_s: dict[str, Any] = {}
+                    for k in ("scenes", "scene_rules", "active_scene_id", "auto_scene_enabled", "scene_locked"):
+                        if k in body:
+                            patch_s[k] = body[k]
+                    cfg_new = config_mgr.update(patch_s)
+                    if "active_scene_id" in body:
+                        cfg_new = config_mgr.activate_scene(str(body["active_scene_id"]))
+                    if on_config_updated:
+                        on_config_updated()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "config": config_mgr.to_dict()})
+                elif path == "/api/scenes/activate":
+                    body = self._read_json()
+                    sid = str(body.get("scene_id") or config_mgr.get().active_scene_id)
+                    lock_val = body.get("lock")
+                    config_mgr.activate_scene(sid, lock=(bool(lock_val) if lock_val is not None else None))
+                    if on_config_updated:
+                        on_config_updated()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "config": config_mgr.to_dict()})
+                elif path == "/api/scenes/convert-freeform":
+                    cur_c = config_mgr.get()
+                    layers = convert_columns_to_freeform(cur_c.layout)
+                    config_mgr.update({"layout_mode": "freeform", "freeform_layers": layers})
+                    if on_config_updated:
+                        on_config_updated()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "config": config_mgr.to_dict()})
+                elif path == "/api/assets/upload":
+                    body = self._read_json()
+                    fname_raw = Path(str(body.get("filename") or "asset.png")).name
+                    b64 = str(body.get("data_b64") or "")
+                    if not b64:
+                        raise ValueError("缺少文件内容")
+                    raw_bytes = base64.b64decode(b64)
+                    safe_name = f"{int(time.time())}_{fname_raw}"
+                    dest = assets_user_dir / safe_name
+                    dest.write_bytes(raw_bytes)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "filename": safe_name, "path": safe_name})
                 elif path == "/api/themes/import":
                     body = self._read_json()
                     dt = import_design_md_theme(str(body.get("slug") or body.get("url") or ""))
@@ -1197,6 +2033,11 @@ def start_web_server(
                 elif path == "/api/carousel/prev":
                     idx = aggregator.step(-1)
                     self._send_json(HTTPStatus.OK, {"ok": True, "active_index": idx})
+                elif path == "/api/probe-fps":
+                    if on_probe_fps is None:
+                        self._send_json(HTTPStatus.OK, {"ok": False, "error": "当前模式不支持硬件帧率探测"})
+                    else:
+                        self._send_json(HTTPStatus.OK, on_probe_fps())
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             except Exception as exc:

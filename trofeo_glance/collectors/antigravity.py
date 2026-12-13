@@ -151,6 +151,7 @@ class AntigravityCollector:
                 custom_store,
                 native_quota=None,
                 now=now,
+                model_name=model,
             )
 
             results.append(

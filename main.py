@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import sys
 import time
@@ -27,7 +28,23 @@ def main() -> int:
     parser.add_argument("--city", type=str, default=None, help="天气城市")
     parser.add_argument("--rotation", choices=["auto", "0", "90", "180", "270"], default=None)
     parser.add_argument("--render-sample", type=str, default=None, help="仅渲染单帧到指定路径并退出")
+    parser.add_argument("--probe-fps", action="store_true", help="探测当前 USB 屏幕硬件支持的最大帧率并退出")
     args = parser.parse_args()
+
+    if args.probe_fps:
+        from trofeo_glance.usb_ly_driver import WinUsbLyDisplay
+
+        cfg = ConfigManager().get()
+        usb = WinUsbLyDisplay()
+        if not usb.connect():
+            print(json.dumps({"ok": False, "error": usb.status_text}, ensure_ascii=False, indent=2))
+            return 1
+        try:
+            report = usb.probe_max_fps(rotation_cfg=cfg.rotation, brightness_pct=cfg.brightness)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report.get("ok") else 1
+        finally:
+            usb.close()
 
     if args.studio:
         from trofeo_glance.studio_app import launch_studio
