@@ -1,4 +1,4 @@
-# Trofeo Glance v3.1.1 — 利民 TROFEO VISION 9.16 LCD 跨平台智控与设计工坊
+# Trofeo Glance v3.1.2 — 利民 TROFEO VISION 9.16 LCD 跨平台智控与设计工坊
 
 支持 **Windows（原生 WinUSB 免驱）** 与 **macOS（libusb / PyUSB）** 驱动 **利民（Thermalright）TROFEO VISION 9.16 LCD WHITE（1920×462，`0416:5408`）**。
 

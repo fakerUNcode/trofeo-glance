@@ -832,6 +832,32 @@ class TestGlanceV2(unittest.TestCase):
             self.assertFalse(res2["ok"])
             self.assertEqual(res2["method"], "soft_reset")
 
+    def test_daemon_lifecycle_health_and_single_owner_usb(self) -> None:
+        import threading
+        from unittest.mock import MagicMock
+        from trofeo_glance import __version__
+        from trofeo_glance.daemon_app import _AsyncUsbPusher
+        from trofeo_glance.studio_app import _daemon_needs_restart
+
+        self.assertTrue(_daemon_needs_restart(None, __version__))
+        self.assertTrue(_daemon_needs_restart({"version": "2.4.0", "heartbeat_age_s": 0.2}, __version__))
+        self.assertTrue(_daemon_needs_restart({"version": __version__, "heartbeat_age_s": 18.0}, __version__))
+        self.assertFalse(_daemon_needs_restart({"version": __version__, "heartbeat_age_s": 1.2}, __version__))
+
+        mock_usb = MagicMock()
+        mock_usb.connected = False
+        mock_usb.measured_usb_fps = 0.0
+        mock_usb.wake_device.return_value = {"ok": True, "method": "soft_reset"}
+        ev = threading.Event()
+        pusher = _AsyncUsbPusher(mock_usb, ev)
+        pusher.set_usb_enabled(True)
+        res = pusher.run_wake(allow_os_restart=False)
+        self.assertTrue(res["ok"])
+        mock_usb.wake_device.assert_called_once_with(allow_os_restart=False)
+        ev.set()
+        pusher.stop()
+        mock_usb.close.assert_called()
+
 
 if __name__ == "__main__":
     unittest.main()

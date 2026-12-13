@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
-from typing import Any
-from urllib.request import urlopen
+from typing import Any, Optional
+from urllib.request import Request, urlopen
 
+from . import __version__
 from .config import ConfigManager, get_app_data_dir
 
 WINDOW_TITLE = "Trofeo Glance Studio · 利民 9.16 纵横视界设计工坊"
@@ -124,17 +127,126 @@ def _release_named_mutex(handle: Any) -> None:
             pass
 
 
-def _daemon_alive(host: str, port: int) -> bool:
+def _query_daemon_health(host: str, port: int) -> Optional[dict[str, Any]]:
     try:
-        with urlopen(f"http://{host}:{port}/api/state", timeout=0.8) as r:
-            return r.status == 200
+        with urlopen(f"http://{host}:{port}/api/health", timeout=0.9) as r:
+            if r.status == 200:
+                d = json.loads(r.read().decode("utf-8"))
+                return d if isinstance(d, dict) else None
     except Exception:
-        return False
+        pass
+    try:
+        with urlopen(f"http://{host}:{port}/api/state", timeout=0.9) as r:
+            if r.status == 200:
+                d = json.loads(r.read().decode("utf-8"))
+                if isinstance(d, dict):
+                    return {
+                        "ok": True,
+                        "version": str((d.get("update") or {}).get("current_version") or ""),
+                        "heartbeat_age_s": 0.0,
+                        "usb_connected": bool(d.get("usb_connected")),
+                        "usb_enabled": bool((d.get("config") or {}).get("usb_enabled", True)),
+                    }
+    except Exception:
+        pass
+    return None
+
+
+def _daemon_needs_restart(health: Optional[dict[str, Any]], expected_version: str = __version__) -> bool:
+    if not isinstance(health, dict):
+        return True
+    ver = str(health.get("version") or "").strip()
+    if ver != str(expected_version).strip():
+        return True
+    try:
+        age = float(health.get("heartbeat_age_s") or 0.0)
+    except (TypeError, ValueError):
+        age = 0.0
+    if age >= 12.0:
+        return True
+    return False
+
+
+def _terminate_stale_daemons(host: str, port: int, target_pid: Optional[int] = None) -> None:
+    try:
+        req = Request(f"http://{host}:{port}/api/daemon/shutdown", data=b"{}", method="POST")
+        with urlopen(req, timeout=0.8):
+            pass
+        for _ in range(16):
+            if _query_daemon_health(host, port) is None:
+                break
+            time.sleep(0.12)
+    except Exception:
+        pass
+
+    try:
+        import psutil  # type: ignore
+
+        my_pid = os.getpid()
+        victims = []
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                pid = int(proc.info.get("pid") or 0)
+                if not pid or pid == my_pid:
+                    continue
+                nm = str(proc.info.get("name") or "").lower()
+                cmd = " ".join(proc.info.get("cmdline") or []).lower()
+                is_daemon = (
+                    (target_pid is not None and pid == int(target_pid))
+                    or "trofeoglancedaemon" in nm
+                    or ("run_daemon.py" in cmd and "python" in nm)
+                )
+                if is_daemon:
+                    victims.append(proc)
+            except Exception:
+                continue
+
+        for proc in victims:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if victims:
+            _gone, alive = psutil.wait_procs(victims, timeout=1.5)
+            for proc in alive:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            time.sleep(0.25)
+    except Exception:
+        pass
+
+
+def _daemon_alive(host: str, port: int) -> bool:
+    return _query_daemon_health(host, port) is not None
+
+
+def _trigger_silent_usb_wake(host: str, port: int) -> None:
+    def _run() -> None:
+        try:
+            req = Request(
+                f"http://{host}:{port}/api/usb/wake",
+                data=json.dumps({"allow_os_restart": False}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=4.0):
+                pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def _ensure_daemon_running(host: str, port: int) -> None:
-    if _daemon_alive(host, port):
+    health = _query_daemon_health(host, port)
+    if health is not None and not _daemon_needs_restart(health, __version__):
+        if health.get("usb_enabled", True) and not health.get("usb_connected", False):
+            _trigger_silent_usb_wake(host, port)
         return
+
+    _terminate_stale_daemons(host, port, target_pid=health.get("pid") if isinstance(health, dict) else None)
     if getattr(sys, "frozen", False):
         if sys.platform == "darwin":
             d_bin = Path(sys.executable).resolve().parent.parent.parent / "TrofeoGlanceDaemon"
@@ -155,8 +267,8 @@ def _ensure_daemon_running(host: str, port: int) -> None:
             [str(py), str(root / "run_daemon.py")],
             creationflags=0x08000000 if os.name == "nt" else 0,
         )
-    for _ in range(25):
-        if _daemon_alive(host, port):
+    for _ in range(30):
+        if _query_daemon_health(host, port) is not None:
             break
         time.sleep(0.25)
 

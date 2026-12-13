@@ -564,13 +564,20 @@ _STUDIO_HTML = """<!doctype html>
         </div>
         <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line);">
           <div class="row" style="justify-content:space-between;">
-            <span style="font-size:12px;font-weight:600;">软件版本 <span id="curVerLbl">v3.1.1</span></span>
+            <span style="font-size:12px;font-weight:600;">软件版本 <span id="curVerLbl">v3.1.2</span></span>
             <div class="row">
               <button id="autoUpdBtn" class="chip-toggle on" onclick="toggleAutoUpdate()">✓ 自动推送更新</button>
               <button class="btn" onclick="checkForUpdates()">检查更新</button>
             </div>
           </div>
           <div id="updSetMsg" style="font-size:11px;color:var(--muted);margin-top:6px;">—</div>
+          <div class="row" style="margin-top:8px;justify-content:space-between;">
+            <span id="daemonHealthLbl" style="font-size:11px;color:var(--muted);">后台守护: 检测中</span>
+            <div class="row">
+              <button class="btn" style="padding:4px 10px;font-size:12px;" onclick="restartDaemon()">重启后台</button>
+              <button class="btn" style="padding:4px 10px;font-size:12px;color:#b91c1c;" onclick="shutdownDaemon()">彻底退出</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -679,6 +686,7 @@ async function loadState() {
       applyConfigToLocal(s.config);
     }
     if (s.update) renderUpdateState(s.update);
+    refreshDaemonHealth();
     document.getElementById('demoBtn').textContent = s.demo_mode ? '实况' : '演示';
   } catch (e) {}
 }
@@ -743,6 +751,32 @@ function dismissUpdateBanner() {
 async function toggleAutoUpdate() {
   await patchConfig({auto_check_updates: !(curCfg.auto_check_updates !== false)});
   syncFormFromCfg();
+}
+async function refreshDaemonHealth() {
+  try {
+    const r = await fetch('/api/health');
+    const h = await r.json();
+    const el = document.getElementById('daemonHealthLbl');
+    if (el && h.ok) {
+      el.textContent = `后台守护: PID ${h.pid || '-'} · 心跳 ${h.heartbeat_age_s ?? 0}s`;
+    }
+  } catch (e) {}
+}
+async function restartDaemon() {
+  const el = document.getElementById('daemonHealthLbl');
+  if (el) el.textContent = '正在重启后台屏幕服务…';
+  try {
+    await fetch('/api/daemon/restart', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    setTimeout(() => { loadState(); refreshDaemonHealth(); }, 2500);
+  } catch (e) {}
+}
+async function shutdownDaemon() {
+  if (!confirm('确认彻底退出后台屏幕服务？退出后副屏将停止刷新，下次打开 Studio 会自动重新启动。')) return;
+  try {
+    await fetch('/api/daemon/shutdown', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const el = document.getElementById('daemonHealthLbl');
+    if (el) el.textContent = '后台屏幕服务已彻底退出';
+  } catch (e) {}
 }
 
 function applyConfigToLocal(cfg) {
@@ -1977,7 +2011,10 @@ def start_web_server(
     pet_engine: Optional[PetEngine] = None,
     on_config_updated: Optional[Callable[[], None]] = None,
     on_probe_fps: Optional[Callable[[], dict[str, Any]]] = None,
-    on_wake_usb: Optional[Callable[[], dict[str, Any]]] = None,
+    on_wake_usb: Optional[Callable[..., dict[str, Any]]] = None,
+    on_health: Optional[Callable[[], dict[str, Any]]] = None,
+    on_daemon_shutdown: Optional[Callable[[], dict[str, Any]]] = None,
+    on_daemon_restart: Optional[Callable[[], dict[str, Any]]] = None,
     media_audio: Optional[Any] = None,
     context_watcher: Optional[Any] = None,
     web_widget_engine: Optional[Any] = None,
@@ -2196,6 +2233,9 @@ def start_web_server(
                 self._send_json(HTTPStatus.OK, {"pets": pets})
             elif path == "/api/autostart":
                 self._send_json(HTTPStatus.OK, {"enabled": get_autostart_enabled()})
+            elif path == "/api/health":
+                h = on_health() if on_health else {"ok": True, "pid": os.getpid(), "heartbeat_age_s": 0.0}
+                self._send_json(HTTPStatus.OK, h)
             elif path == "/api/update/status":
                 st = update_service.get_status() if update_service else {"has_update": False, "status": "idle"}
                 self._send_json(HTTPStatus.OK, {"ok": True, "update": st})
@@ -2346,7 +2386,15 @@ def start_web_server(
                     if on_wake_usb is None:
                         self._send_json(HTTPStatus.OK, {"ok": False, "error": "当前模式不支持 USB 唤醒"})
                     else:
-                        self._send_json(HTTPStatus.OK, on_wake_usb())
+                        body = self._read_json()
+                        allow_os = bool(body.get("allow_os_restart", True))
+                        self._send_json(HTTPStatus.OK, on_wake_usb(allow_os_restart=allow_os))
+                elif path == "/api/daemon/shutdown":
+                    res = on_daemon_shutdown() if on_daemon_shutdown else {"ok": False, "error": "不支持"}
+                    self._send_json(HTTPStatus.OK, res)
+                elif path == "/api/daemon/restart":
+                    res = on_daemon_restart() if on_daemon_restart else {"ok": False, "error": "不支持"}
+                    self._send_json(HTTPStatus.OK, res)
                 elif path == "/api/update/check":
                     st = update_service.check_now(manual=True) if update_service else {"has_update": False}
                     self._send_json(HTTPStatus.OK, {"ok": True, "update": st})
