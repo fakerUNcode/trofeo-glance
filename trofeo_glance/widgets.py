@@ -48,6 +48,15 @@ WIDGET_CATALOG: tuple[WidgetMeta, ...] = (
     WidgetMeta("webhook_feed", "外部 Webhook 信息流", "自定义", "接收外部脚本推送的任意构建/告警信息"),
     WidgetMeta("stock_crypto", "行情关注卡片", "自定义", "展示关注的股票/加密资产备忘看板"),
     WidgetMeta("ambient_visualizer", "声波 / 节律律动", "时间与环境", "随系统负载柔和呼吸的极简律动条"),
+    WidgetMeta("media_stage", "黑胶歌词频谱台", "视听氛围", "旋转专辑封面 + 滚动歌词 + WASAPI 实时频谱"),
+    WidgetMeta("media_vinyl", "旋转黑胶唱片", "视听氛围", "SMTC 实时专辑封面黑胶唱盘与歌名进度"),
+    WidgetMeta("audio_spectrum", "实时音频频谱", "视听氛围", "48段 WASAPI Loopback FFT 柱状/镜像/声波"),
+    WidgetMeta("lyrics_bar", "滚动歌词条", "视听氛围", "自动匹配本地 .lrc 与公开同步歌词"),
+    WidgetMeta("living_window", "天气昼夜全景窗", "视听氛围", "随本地天气与时段自动变化的窗景生态"),
+    WidgetMeta("split_flap_board", "机场机械翻牌屏", "视听氛围", "复古机械翻牌字符显示时间/天气/状态"),
+    WidgetMeta("transit_line_bar", "电车报站进度条", "视听氛围", "山手线风格横向站点轨展示任务与步骤"),
+    WidgetMeta("web_widget", "HTML/Web 插件槽", "自由扩展", "运行自定义 HTML/CSS/JS 或网页卡片并注入实时状态"),
+    WidgetMeta("image_sticker", "透明贴纸 / 动图", "自由扩展", "叠加自定义 PNG 边框/贴纸或动态 GIF/WebP"),
 )
 
 WIDGET_TYPES = {w.widget_type for w in WIDGET_CATALOG}
@@ -192,6 +201,70 @@ WIDGET_SCHEMAS: dict[str, dict[str, Any]] = {
         "styles": [],
         "toggles": [("show_name", "名称", True)],
         "fields": [],
+    },
+    "media_stage": {
+        "supports_icon": True,
+        "styles": [("standard", "黑胶三栏"), ("compact", "紧凑频谱"), ("minimal", "极简歌词")],
+        "toggles": [("show_cover", "黑胶封面", True), ("show_lyrics", "歌词", True), ("show_spectrum", "频谱", True), ("show_progress", "进度条", True)],
+        "fields": [],
+    },
+    "media_vinyl": {
+        "supports_icon": False,
+        "styles": [("disc", "黑胶唱盘"), ("cover", "方形封面")],
+        "toggles": [("show_title", "歌名", True), ("show_artist", "歌手", True), ("show_progress", "进度", True)],
+        "fields": [],
+    },
+    "audio_spectrum": {
+        "supports_icon": True,
+        "styles": [("bars", "柱状"), ("mirror", "镜像"), ("wave", "声波"), ("particles", "粒子")],
+        "toggles": [("show_icon", "图标", False), ("show_title", "标题", False), ("show_peaks", "峰值帽", True), ("rainbow", "彩虹渐变", True)],
+        "fields": [("sensitivity", "灵敏度", "number", 1.0, {"min": 0.4, "max": 3.0})],
+    },
+    "lyrics_bar": {
+        "supports_icon": True,
+        "styles": [("dual_line", "双行滚动"), ("hero_single", "大字单行"), ("karaoke", "卡拉OK扫色")],
+        "toggles": [("show_icon", "图标", False), ("show_title", "歌名", True)],
+        "fields": [],
+    },
+    "living_window": {
+        "supports_icon": False,
+        "styles": [("city_window", "都市窗台"), ("japanese_eaves", "日式屋檐"), ("mountain_sea", "山海远景")],
+        "toggles": [("show_badge", "气象标", True), ("show_pet", "联动桌宠", True)],
+        "fields": [
+            ("weather_override", "天气", "select", "auto", [("auto", "实况天气"), ("sun", "晴天"), ("cloudy", "多云"), ("rain", "小雨"), ("storm", "雷雨"), ("snow", "飘雪"), ("fog", "薄雾")]),
+            ("time_override", "时段", "select", "auto", [("auto", "实时昼夜"), ("dawn", "清晨"), ("day", "白昼"), ("sunset", "傍晚"), ("night", "深夜")]),
+        ],
+    },
+    "split_flap_board": {
+        "supports_icon": True,
+        "styles": [("departure", "航显信息"), ("clock_hero", "大字翻牌"), ("custom", "自定义文本")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "标题", True)],
+        "fields": [("text", "文本", "text", "TROFEO 9.16 · ON TIME", {})],
+    },
+    "transit_line_bar": {
+        "supports_icon": True,
+        "styles": [("yamanote", "山手线绿"), ("shinkansen", "新干线蓝"), ("night_exp", "夜行金")],
+        "toggles": [("show_icon", "图标", True), ("show_title", "线路名", True)],
+        "fields": [
+            ("data_source", "站点源", "select", "auto", [("auto", "智能体进度"), ("todo", "今日待办"), ("pomodoro", "番茄钟")]),
+        ],
+    },
+    "web_widget": {
+        "supports_icon": False,
+        "styles": [("standard", "全尺寸")],
+        "toggles": [("transparent_bg", "透明背景", False)],
+        "fields": [
+            ("mode", "模式", "select", "template", [("template", "内置模板"), ("html", "自定义HTML"), ("url", "网页URL")]),
+            ("template", "模板", "select", "neon_clock", [("neon_clock", "赛博时钟"), ("starfield_3d", "3D星海"), ("system_hud", "科幻HUD"), ("github_pulse", "代码脉冲")]),
+            ("url", "URL", "text", "", {}),
+            ("refresh_ms", "刷新ms", "number", 500, {"min": 200, "max": 10000}),
+        ],
+    },
+    "image_sticker": {
+        "supports_icon": False,
+        "styles": [("contain", "完整适配"), ("cover", "铺满裁切")],
+        "toggles": [("show_card", "毛玻璃底", False)],
+        "fields": [("asset_path", "文件名", "text", "", {})],
     },
 }
 

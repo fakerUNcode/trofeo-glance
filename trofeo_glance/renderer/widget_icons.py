@@ -71,6 +71,15 @@ DEFAULT_WIDGET_ICONS: dict[str, str] = {
     "webhook_feed": "bolt",
     "stock_crypto": "chart",
     "ambient_visualizer": "pulse",
+    "media_stage": "music",
+    "media_vinyl": "music",
+    "audio_spectrum": "pulse",
+    "lyrics_bar": "music",
+    "living_window": "globe",
+    "split_flap_board": "clock",
+    "transit_line_bar": "bolt",
+    "web_widget": "layers",
+    "image_sticker": "sparkle",
 }
 
 

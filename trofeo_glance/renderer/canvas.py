@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import math
 import os
+import threading
 from typing import Any, Optional
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -23,10 +24,21 @@ from .icons import (
     render_weather_icon,
 )
 from .theme import blend_hex, hex_to_rgba
+from .v3_widgets import draw_urgent_banner, render_v3_widget
 from .widget_icons import DEFAULT_WIDGET_ICONS, render_widget_icon
 
 WIDTH = 1920
 HEIGHT = 462
+_LAYER_TLS = threading.local()
+_METRICS_LOCK = threading.RLock()
+_TEXT_WIDTH_CACHE: dict[tuple[Any, int, str], float] = {}
+_TEXT_HEIGHT_CACHE: dict[tuple[Any, int, str], float] = {}
+_TRUNCATE_CACHE: dict[tuple[Any, int, str, float], str] = {}
+_WRAP_CACHE: dict[tuple[Any, int, str, float], tuple[str, ...]] = {}
+
+
+def _font_cache_id(font: ImageFont.ImageFont) -> tuple[Any, int]:
+    return (getattr(font, "path", None) or id(font), int(getattr(font, "size", 0) or 0))
 
 _WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 _KINOKU_NO_START = set("，。、！？；：）)】」』.,!?;:)]}")
@@ -124,15 +136,37 @@ def _theme_text_font(theme: DesignTheme, text: str, size: int) -> ImageFont.Free
 def _text_width(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> float:
     if not text:
         return 0.0
-    box = draw.textbbox((0, 0), text, font=font)
-    return float(box[2] - box[0])
+    fid, fsz = _font_cache_id(font)
+    key = (fid, fsz, text)
+    with _METRICS_LOCK:
+        cached = _TEXT_WIDTH_CACHE.get(key)
+        if cached is not None:
+            return cached
+    box = font.getbbox(text) if hasattr(font, "getbbox") else draw.textbbox((0, 0), text, font=font)
+    val = float(box[2] - box[0])
+    with _METRICS_LOCK:
+        if len(_TEXT_WIDTH_CACHE) >= 4096:
+            _TEXT_WIDTH_CACHE.clear()
+        _TEXT_WIDTH_CACHE[key] = val
+    return val
 
 
 def _text_height(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> float:
     if not text:
         return 0.0
-    box = draw.textbbox((0, 0), text, font=font)
-    return float(box[3] - box[1])
+    fid, fsz = _font_cache_id(font)
+    key = (fid, fsz, text)
+    with _METRICS_LOCK:
+        cached = _TEXT_HEIGHT_CACHE.get(key)
+        if cached is not None:
+            return cached
+    box = font.getbbox(text) if hasattr(font, "getbbox") else draw.textbbox((0, 0), text, font=font)
+    val = float(box[3] - box[1])
+    with _METRICS_LOCK:
+        if len(_TEXT_HEIGHT_CACHE) >= 4096:
+            _TEXT_HEIGHT_CACHE.clear()
+        _TEXT_HEIGHT_CACHE[key] = val
+    return val
 
 
 def _fit_font(
@@ -156,17 +190,31 @@ def _fit_font(
 def _truncate_text(
     draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_w: float
 ) -> str:
-    if not text or _text_width(draw, text, font) <= max_w:
+    if not text:
         return text
-    ell = "…"
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if _text_width(draw, text[:mid] + ell, font) <= max_w:
-            lo = mid
-        else:
-            hi = mid - 1
-    return (text[:lo].rstrip() + ell) if lo > 0 else ell
+    fid, fsz = _font_cache_id(font)
+    key = (fid, fsz, text, round(float(max_w), 1))
+    with _METRICS_LOCK:
+        cached = _TRUNCATE_CACHE.get(key)
+        if cached is not None:
+            return cached
+    if _text_width(draw, text, font) <= max_w:
+        res = text
+    else:
+        ell = "…"
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _text_width(draw, text[:mid] + ell, font) <= max_w:
+                lo = mid
+            else:
+                hi = mid - 1
+        res = (text[:lo].rstrip() + ell) if lo > 0 else ell
+    with _METRICS_LOCK:
+        if len(_TRUNCATE_CACHE) >= 2048:
+            _TRUNCATE_CACHE.clear()
+        _TRUNCATE_CACHE[key] = res
+    return res
 
 
 def _wrap_lines(
@@ -178,6 +226,12 @@ def _wrap_lines(
     clean = " ".join((text or "").split())
     if not clean:
         return []
+    fid, fsz = _font_cache_id(font)
+    key = (fid, fsz, clean, round(float(max_w), 1))
+    with _METRICS_LOCK:
+        cached = _WRAP_CACHE.get(key)
+        if cached is not None:
+            return list(cached)
     lines: list[str] = []
     cur = ""
     for ch in clean:
@@ -199,6 +253,10 @@ def _wrap_lines(
             cur = ch.lstrip()
     if cur:
         lines.append(cur)
+    with _METRICS_LOCK:
+        if len(_WRAP_CACHE) >= 1024:
+            _WRAP_CACHE.clear()
+        _WRAP_CACHE[key] = tuple(lines)
     return lines
 
 
@@ -367,6 +425,11 @@ def _rounded_mask(w: int, h: int, r: int) -> Image.Image:
     return m
 
 
+@lru_cache(maxsize=64)
+def _frosted_overlay(w: int, h: int, fill_c: str, alpha_int: int) -> Image.Image:
+    return Image.new("RGBA", (w, h), hex_to_rgba(fill_c, alpha_int))
+
+
 def _composite_frosted_panel(
     canvas: Image.Image,
     blurred_bg: Image.Image,
@@ -380,35 +443,50 @@ def _composite_frosted_panel(
     border_hex: Optional[str] = None,
     border_w: int = 2,
     is_hero: bool = False,
+    borderless: bool = False,
+    radius_override: Optional[int] = None,
+    allow_transparent: bool = False,
 ) -> None:
-    r = min(theme.radius, max(2, min(w, h) // 5))
+    r = min(radius_override if radius_override is not None else theme.radius, max(2, min(w, h) // 5))
+    tl_ov = getattr(_LAYER_TLS, "override", None)
+    if isinstance(tl_ov, dict):
+        frost_opacity = float(tl_ov.get("opacity", frost_opacity))
+        borderless = borderless or bool(tl_ov.get("borderless", False))
+        if tl_ov.get("radius") is not None:
+            r = min(int(tl_ov["radius"]), max(2, min(w, h) // 5))
+        if tl_ov.get("allow_transparent"):
+            allow_transparent = True
     draw = ImageDraw.Draw(canvas)
     shadow_a = 38 if not theme.is_dark else 95
-    if theme.chrome_style not in ("figma_handles", "vercel_crosshair"):
+    if not borderless and theme.chrome_style not in ("figma_handles", "vercel_crosshair"):
         draw.rounded_rectangle(
             [x + 2, y + 5, x + w + 2, y + h + 5],
             radius=r,
             fill=(140, 148, 160, shadow_a) if not theme.is_dark else (0, 0, 0, shadow_a),
         )
 
-    eff_op = theme.frost_override if theme.frost_override is not None else frost_opacity
-    patch = blurred_bg.crop((x, y, x + w, y + h)).convert("RGBA")
-    alpha_int = int(round(max(0.35, min(0.96, eff_op)) * 255))
+    eff_op = frost_opacity if allow_transparent else (theme.frost_override if theme.frost_override is not None else frost_opacity)
+    min_op = 0.0 if allow_transparent else 0.35
+    patch = blurred_bg.crop((x, y, x + w, y + h))
+    if patch.mode != "RGBA":
+        patch = patch.convert("RGBA")
+    alpha_int = int(round(max(min_op, min(0.96, eff_op)) * 255))
     fill_c = tint_hex or theme.card
-    overlay = Image.new("RGBA", (w, h), hex_to_rgba(fill_c, alpha_int))
+    overlay = _frosted_overlay(w, h, fill_c, alpha_int)
     glass = Image.alpha_composite(patch, overlay)
 
     mask = _rounded_mask(w, h, r)
     canvas.paste(glass, (x, y), mask)
 
-    bd_col = border_hex or theme.border
-    bd_alpha = 225 if not theme.is_dark else 165
-    draw.rounded_rectangle(
-        [x, y, x + w - 1, y + h - 1],
-        radius=r,
-        outline=hex_to_rgba(bd_col, bd_alpha),
-        width=border_w,
-    )
+    if not borderless:
+        bd_col = border_hex or theme.border
+        bd_alpha = 225 if not theme.is_dark else 165
+        draw.rounded_rectangle(
+            [x, y, x + w - 1, y + h - 1],
+            radius=r,
+            outline=hex_to_rgba(bd_col, bd_alpha),
+            width=border_w,
+        )
 
     cs = theme.chrome_style
     if cs == "google_4bar":
@@ -442,6 +520,12 @@ def _composite_frosted_panel(
         draw.line([(x + 28, y + 1), (x + w - 28, y + 1)], fill=hex_to_rgba(theme.accent_primary, 210), width=2)
     elif cs == "terminal_cyber":
         draw.line([(x + 14, y + 1), (x + min(110, w - 14), y + 1)], fill=hex_to_rgba(theme.accent_primary, 240), width=3)
+    elif cs == "split_flap":
+        draw.line([(x + 8, y + h // 2), (x + w - 8, y + h // 2)], fill=(12, 14, 18, 130), width=1)
+        for rx_p in (x + 10, x + w - 14):
+            draw.ellipse([rx_p, y + 10, rx_p + 4, y + 14], fill=(120, 126, 138, 190))
+    elif cs == "transit_header":
+        draw.rounded_rectangle([x + 12, y + 5, x + w - 12, y + 9], radius=2, fill=hex_to_rgba(theme.accent_primary, 230))
 
 
 def _quota_color(pct: Optional[float], theme: DesignTheme) -> str:
@@ -506,6 +590,14 @@ def render_frame(
     theme_name: str = "cement_frost",
     *,
     layout: Optional[list[dict[str, Any]]] = None,
+    layout_mode: str = "columns",
+    freeform_layers: Optional[list[dict[str, Any]]] = None,
+    backdrop: Optional[dict[str, Any]] = None,
+    backdrop_engine: Optional[Any] = None,
+    media_state: Optional[dict[str, Any]] = None,
+    media_cover: Optional[Image.Image] = None,
+    web_widget_engine: Optional[Any] = None,
+    urgent_banner: Optional[dict[str, Any]] = None,
     frost_blur: int = 12,
     frost_opacity: float = 0.74,
     pet_engine: Optional[PetEngine] = None,
@@ -518,19 +610,23 @@ def render_frame(
     widget_prefs: Optional[dict[str, Any]] = None,
     agent_display: Optional[dict[str, Any]] = None,
     board_display: Optional[dict[str, Any]] = None,
+    smooth_interpolation: bool = True,
 ) -> Image.Image:
-    """Render 1920x462 adaptive frosted-glass dashboard."""
+    """Render 1920x462 adaptive frosted-glass dashboard (Columns or Freeform Layers)."""
     theme = get_design_theme(theme_name)
-    base, blurred = _build_ambient_backdrop(theme.theme_id, frost_blur)
+    if backdrop_engine is not None:
+        base, blurred = backdrop_engine.get_backdrop(
+            backdrop,
+            theme,
+            frost_blur,
+            snapshot.weather,
+            snapshot.now_ts,
+            _build_ambient_backdrop,
+            smooth=bool(smooth_interpolation),
+        )
+    else:
+        base, blurred = _build_ambient_backdrop(theme.theme_id, frost_blur)
     canvas = base.copy()
-
-    cols = layout if (isinstance(layout, list) and len(layout) >= 1) else _default_layout()
-    total_w = sum(max(0.08, float(c.get("weight") or 0.25)) for c in cols)
-    pad_x = 18
-    pad_y = 16
-    gutter = 16
-    avail_w = WIDTH - pad_x * 2 - gutter * (len(cols) - 1)
-    avail_h = HEIGHT - pad_y * 2
 
     ag_cfg = default_agent_display()
     if isinstance(agent_display, dict):
@@ -554,20 +650,61 @@ def render_frame(
         "widget_prefs": widget_prefs or {},
         "agent_display": ag_cfg,
         "board_display": bd_cfg,
+        "media_state": media_state or {},
+        "media_cover": media_cover,
+        "backdrop_engine": backdrop_engine,
+        "web_widget_engine": web_widget_engine,
+        "smooth_interpolation": bool(smooth_interpolation),
     }
 
-    cur_x = pad_x
     active_status = snapshot.current_agent.status if snapshot.current_agent else AgentStatus.IDLE
-    for idx_c, col in enumerate(cols):
-        w_ratio = max(0.08, float(col.get("weight") or 0.25)) / total_w
-        cw = (WIDTH - pad_x - cur_x) if idx_c == len(cols) - 1 else int(round(avail_w * w_ratio))
-        mods = (col.get("modules") or [{"type": "custom_text"}])[:4]
-        rects = _compute_module_rects(cur_x, pad_y, cw, avail_h, len(mods))
-        ctx["cur_col_idx"] = idx_c
-        for mod, (mx, my, mw, mh) in zip(mods, rects):
-            _render_module(canvas, mx, my, mw, mh, mod, ctx)
-        _paste_pet_if_targeted(canvas, f"col:{idx_c}", cur_x, pad_y, cw, avail_h, active_status, ctx)
-        cur_x += cw + gutter
+
+    if layout_mode == "freeform" and isinstance(freeform_layers, list) and len(freeform_layers) > 0:
+        ordered = sorted(
+            [ly for ly in freeform_layers if isinstance(ly, dict)],
+            key=lambda l: int(l.get("z") or 0),
+        )
+        for ly in ordered:
+            lw = max(60, min(WIDTH, int(ly.get("w") or 320)))
+            lh = max(40, min(HEIGHT, int(ly.get("h") or 180)))
+            lx = max(0, min(WIDTH - lw, int(ly.get("x") or 0)))
+            ly_y = max(0, min(HEIGHT - lh, int(ly.get("y") or 0)))
+            layer_op = float(ly.get("opacity") if ly.get("opacity") is not None else 1.0)
+            ctx["layer_override"] = {
+                "opacity": frost_opacity * max(0.0, min(1.0, layer_op)),
+                "borderless": bool(ly.get("borderless", False)),
+                "radius": int(ly["radius"]) if ly.get("radius") is not None else None,
+                "allow_transparent": ly.get("opacity") is not None and float(ly["opacity"]) < 0.99,
+            }
+            _render_module(canvas, lx, ly_y, lw, lh, ly, ctx)
+        ctx.pop("layer_override", None)
+    else:
+        cols = layout if (isinstance(layout, list) and len(layout) >= 1) else _default_layout()
+        total_w = sum(max(0.08, float(c.get("weight") or 0.25)) for c in cols)
+        pad_x = 18
+        pad_y = 16
+        gutter = 16
+        avail_w = WIDTH - pad_x * 2 - gutter * (len(cols) - 1)
+        avail_h = HEIGHT - pad_y * 2
+        cur_x = pad_x
+        for idx_c, col in enumerate(cols):
+            w_ratio = max(0.08, float(col.get("weight") or 0.25)) / total_w
+            cw = (WIDTH - pad_x - cur_x) if idx_c == len(cols) - 1 else int(round(avail_w * w_ratio))
+            mods = (col.get("modules") or [{"type": "custom_text"}])[:4]
+            rects = _compute_module_rects(cur_x, pad_y, cw, avail_h, len(mods))
+            ctx["cur_col_idx"] = idx_c
+            for mod, (mx, my, mw, mh) in zip(mods, rects):
+                _render_module(canvas, mx, my, mw, mh, mod, ctx)
+            _paste_pet_if_targeted(canvas, f"col:{idx_c}", cur_x, pad_y, cw, avail_h, active_status, ctx)
+            cur_x += cw + gutter
+
+    if urgent_banner:
+        draw_urgent_banner(
+            canvas,
+            urgent_banner,
+            theme,
+            {"load_font": _load_font, "truncate": _truncate_text, "text_width": _text_width},
+        )
 
     return canvas.convert("RGB")
 
@@ -634,6 +771,25 @@ def render_widget_thumbnail(
     return card.convert("RGB").resize((320, 160), Image.Resampling.LANCZOS)
 
 
+def _place_pet_rect(
+    x: int, y: int, w: int, h: int, pet_w: int, pet_h: int, anc: str
+) -> tuple[int, int, int, int]:
+    pad_x, pad_y = 14, 10
+    if anc == "bl":
+        px, py = x + pad_x, y + h - pet_h - pad_y
+    elif anc == "tr":
+        px, py = x + w - pet_w - pad_x, y + pad_y
+    elif anc == "tl":
+        px, py = x + pad_x, y + pad_y
+    elif anc == "center":
+        px, py = x + (w - pet_w) // 2, y + (h - pet_h) // 2
+    else:
+        px, py = x + w - pet_w - pad_x, y + h - pet_h - pad_y
+    px = max(x + 4, px)
+    py = max(y + 4, py)
+    return (px, py, px + pet_w, py + pet_h)
+
+
 def _compute_pet_rect(
     target_slots: tuple[str, ...],
     x: int,
@@ -650,24 +806,12 @@ def _compute_pet_rect(
     if ctx["pet_position"] not in target_slots or ctx["pet_engine"] is None:
         return None
     target_h = max(44, min(int(h * 0.40 * ctx["pet_scale"]), 160))
-    pet_img = ctx["pet_engine"].get_frame(ctx["pet_id"], status, snap.now_ts, target_h)
+    pet_img = ctx["pet_engine"].get_frame(
+        ctx["pet_id"], status, snap.now_ts, target_h, smooth=bool(ctx.get("smooth_interpolation", True))
+    )
     if pet_img is None:
         return None
-    anc = str(ctx.get("pet_anchor") or "br")
-    pad_x, pad_y = 14, 10
-    if anc == "bl":
-        px, py = x + pad_x, y + h - pet_img.height - pad_y
-    elif anc == "tr":
-        px, py = x + w - pet_img.width - pad_x, y + pad_y
-    elif anc == "tl":
-        px, py = x + pad_x, y + pad_y
-    elif anc == "center":
-        px, py = x + (w - pet_img.width) // 2, y + (h - pet_img.height) // 2
-    else:
-        px, py = x + w - pet_img.width - pad_x, y + h - pet_img.height - pad_y
-    px = max(x + 4, px)
-    py = max(y + 4, py)
-    return (px, py, px + pet_img.width, py + pet_img.height)
+    return _place_pet_rect(x, y, w, h, pet_img.width, pet_img.height, str(ctx.get("pet_anchor") or "br"))
 
 
 def _paste_pet_if_targeted(
@@ -686,13 +830,12 @@ def _paste_pet_if_targeted(
         return
     snap: DisplaySnapshot = ctx["snapshot"]
     target_h = max(44, min(int(h * 0.40 * ctx["pet_scale"]), 160))
-    pet_img = ctx["pet_engine"].get_frame(ctx["pet_id"], status, snap.now_ts, target_h)
+    pet_img = ctx["pet_engine"].get_frame(
+        ctx["pet_id"], status, snap.now_ts, target_h, smooth=bool(ctx.get("smooth_interpolation", True))
+    )
     if pet_img is None:
         return
-
-    rect = _compute_pet_rect((target_slot,), x, y, w, h, status, snap, ctx)
-    if rect is None:
-        return
+    rect = _place_pet_rect(x, y, w, h, pet_img.width, pet_img.height, str(ctx.get("pet_anchor") or "br"))
     canvas.alpha_composite(pet_img, (rect[0], rect[1]))
 
 
@@ -709,18 +852,44 @@ def _render_module(
     snap: DisplaySnapshot = ctx["snapshot"]
     theme: DesignTheme = ctx["theme"]
 
-    if mtype == "clock_date":
-        _draw_clock_date(canvas, x, y, w, h, mod, snap, theme, ctx)
-    elif mtype == "weather_gps":
-        _draw_weather_gps(canvas, x, y, w, h, mod, snap, theme, ctx)
-    elif mtype == "agent_stage":
-        _draw_agent_stage(canvas, x, y, w, h, snap, theme, ctx)
-    elif mtype == "agent_board":
-        _draw_agent_board(canvas, x, y, w, h, snap, theme, ctx)
-    elif mtype == "pet_companion":
-        _draw_pet_companion(canvas, x, y, w, h, mod, snap, theme, ctx)
-    else:
-        _draw_info_widget(canvas, x, y, w, h, mtype, mod, snap, theme, ctx)
+    def _layer_composite(c, b, px, py, pw, ph, th, op, **kw):
+        ov = ctx.get("layer_override")
+        if isinstance(ov, dict):
+            op = ov.get("opacity", op)
+            kw.setdefault("borderless", bool(ov.get("borderless", False)))
+            if ov.get("radius") is not None:
+                kw.setdefault("radius_override", ov["radius"])
+            if ov.get("allow_transparent"):
+                kw.setdefault("allow_transparent", True)
+        return _composite_frosted_panel(c, b, px, py, pw, ph, th, op, **kw)
+
+    v3_helpers = {
+        "composite": _layer_composite,
+        "load_font": _load_font,
+        "fit_font": _fit_font,
+        "truncate": _truncate_text,
+        "text_width": _text_width,
+        "progress_bar": _draw_progress_bar,
+    }
+    _LAYER_TLS.override = ctx.get("layer_override")
+    try:
+        if render_v3_widget(canvas, x, y, w, h, mtype, mod, snap, theme, ctx, v3_helpers):
+            return
+
+        if mtype == "clock_date":
+            _draw_clock_date(canvas, x, y, w, h, mod, snap, theme, ctx)
+        elif mtype == "weather_gps":
+            _draw_weather_gps(canvas, x, y, w, h, mod, snap, theme, ctx)
+        elif mtype == "agent_stage":
+            _draw_agent_stage(canvas, x, y, w, h, snap, theme, ctx)
+        elif mtype == "agent_board":
+            _draw_agent_board(canvas, x, y, w, h, snap, theme, ctx)
+        elif mtype == "pet_companion":
+            _draw_pet_companion(canvas, x, y, w, h, mod, snap, theme, ctx)
+        else:
+            _draw_info_widget(canvas, x, y, w, h, mtype, mod, snap, theme, ctx)
+    finally:
+        _LAYER_TLS.override = None
 
 
 def _draw_clock_date(
@@ -1356,7 +1525,7 @@ def _draw_agent_board(
         if show_5h:
             blocks.append(("limit", "5小时剩余额度", q.five_hour, q.source))
         if show_7d:
-            blocks.append(("limit", "本周剩余额度", q.weekly, ""))
+            blocks.append(("limit", "本周剩余额度", q.weekly, "" if show_5h else q.source))
     else:
         if show_5h:
             blocks.append(("usage", "5小时实测用量", (q.tokens_5h, f"{q.steps_5h} 步"), ""))
@@ -1438,7 +1607,9 @@ def _draw_pet_companion(
         pet = pe.load_pet(ctx["pet_id"])
         show_name = bool(opts.get("show_name", True)) and bool(pet) and h >= 170
         target_h = max(48, int(min(w, h) * (0.64 if show_name else 0.78) * ctx["pet_scale"]))
-        im = pe.get_frame(ctx["pet_id"], st, snap.now_ts, target_h)
+        im = pe.get_frame(
+            ctx["pet_id"], st, snap.now_ts, target_h, smooth=bool(ctx.get("smooth_interpolation", True))
+        )
         if im is not None:
             px = x + (w - im.width) // 2
             py = y + (h - im.height) // 2 - (10 if show_name else 0)

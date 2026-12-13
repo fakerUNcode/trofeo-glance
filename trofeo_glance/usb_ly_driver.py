@@ -15,7 +15,8 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
-from typing import Optional
+import time
+from typing import Any, Optional
 
 from PIL import Image, ImageEnhance
 
@@ -27,6 +28,8 @@ PID_LY1 = 0x5409
 
 PANEL_WIDTH = 1920
 PANEL_HEIGHT = 462
+PANEL_REFRESH_HZ = 60
+MAX_ADAPTIVE_FPS = 60
 MAX_JPEG_BYTES = 440_000  # Strictly below 450,000-byte firmware drop ceiling
 
 _HANDSHAKE_HEADER = bytes([
@@ -122,9 +125,10 @@ def encode_jpeg_for_ly(
     rotation_deg: int = 0,
     max_bytes: int = MAX_JPEG_BYTES,
     brightness_pct: int = 100,
+    start_quality: int = 92,
 ) -> bytes:
     """Apply optional panel brightness scaling, rotate, and encode baseline 4:2:0 JPEG."""
-    work = img.convert("RGB")
+    work = img if img.mode == "RGB" else img.convert("RGB")
     if brightness_pct < 100:
         factor = max(0.10, min(1.0, brightness_pct / 100.0))
         work = ImageEnhance.Brightness(work).enhance(factor)
@@ -136,7 +140,9 @@ def encode_jpeg_for_ly(
     elif rot == 270:
         work = work.transpose(Image.Transpose.ROTATE_90)
 
-    for quality in (92, 86, 80, 72, 64, 55, 45):
+    q_steps = tuple(q for q in (92, 86, 82, 76, 68, 60, 50, 42) if q <= start_quality) or (42,)
+    data = b""
+    for quality in q_steps:
         out = io.BytesIO()
         work.save(
             out,
@@ -150,6 +156,151 @@ def encode_jpeg_for_ly(
         if len(data) <= max_bytes:
             return data
     return data
+
+
+def _build_probe_sample_image() -> Image.Image:
+    """Create a realistic 1920x462 test frame for hardware USB throughput probing."""
+    from PIL import ImageDraw
+
+    im = Image.new("RGB", (PANEL_WIDTH, PANEL_HEIGHT), (22, 28, 42))
+    d = ImageDraw.Draw(im)
+    for x in range(0, PANEL_WIDTH, 160):
+        d.rounded_rectangle([x + 12, 24, x + 148, PANEL_HEIGHT - 24], radius=16, fill=(36, 48, 72), outline=(88, 130, 210), width=2)
+        d.ellipse([x + 36, 64, x + 124, 152], fill=(56, 189, 248))
+    return im
+
+
+def _resolve_rotation_deg(handshake_info: Optional[HandshakeInfo], rotation_cfg: str) -> int:
+    if rotation_cfg == "auto":
+        return handshake_info.auto_rotation if handshake_info else 180
+    try:
+        return int(rotation_cfg) % 360
+    except ValueError:
+        return 0
+
+
+class _UsbTelemetryMixin:
+    """Shared real-time USB throughput telemetry and hardware max-FPS probing."""
+
+    handshake_info: Optional[HandshakeInfo]
+    connected: bool
+
+    def _init_telemetry(self) -> None:
+        self.panel_refresh_hz: int = PANEL_REFRESH_HZ
+        self.last_send_ms: float = 0.0
+        self.avg_send_ms: float = 0.0
+        self.last_write_ms: float = 0.0
+        self.last_ack_ms: float = 0.0
+        self.avg_write_ms: float = 0.0
+        self.avg_ack_ms: float = 0.0
+        self.last_jpeg_kb: float = 0.0
+        self.measured_usb_fps: float = 0.0
+
+    def _reset_telemetry(self) -> None:
+        self.last_send_ms = 0.0
+        self.avg_send_ms = 0.0
+        self.last_write_ms = 0.0
+        self.last_ack_ms = 0.0
+        self.avg_write_ms = 0.0
+        self.avg_ack_ms = 0.0
+        self.last_jpeg_kb = 0.0
+        self.measured_usb_fps = 0.0
+
+    def _record_send_sample(
+        self,
+        elapsed_ms: float,
+        jpeg_len: int,
+        write_ms: float = 0.0,
+        ack_ms: float = 0.0,
+    ) -> None:
+        ms = max(0.2, float(elapsed_ms))
+        self.last_send_ms = ms
+        self.avg_send_ms = ms if self.avg_send_ms <= 0.0 else (self.avg_send_ms * 0.75 + ms * 0.25)
+        w_ms = max(0.0, float(write_ms))
+        a_ms = max(0.0, float(ack_ms))
+        self.last_write_ms = w_ms
+        self.last_ack_ms = a_ms
+        self.avg_write_ms = w_ms if self.avg_write_ms <= 0.0 else (self.avg_write_ms * 0.75 + w_ms * 0.25)
+        self.avg_ack_ms = a_ms if self.avg_ack_ms <= 0.0 else (self.avg_ack_ms * 0.75 + a_ms * 0.25)
+        self.last_jpeg_kb = jpeg_len / 1024.0
+        self.measured_usb_fps = min(float(self.panel_refresh_hz), 1000.0 / max(1.0, self.avg_send_ms))
+
+    def probe_max_fps(
+        self,
+        sample_img: Optional[Image.Image] = None,
+        rotation_cfg: str = "auto",
+        brightness_pct: int = 100,
+        frames: int = 10,
+        qualities: tuple[int, ...] = (92, 84, 76),
+    ) -> dict[str, Any]:
+        """Measure actual USB bulk + firmware decode throughput across JPEG qualities."""
+        if not self.connected:
+            return {"ok": False, "error": "USB 屏幕未连接", "panel_refresh_hz": self.panel_refresh_hz}
+
+        base_img = sample_img if sample_img is not None else _build_probe_sample_image()
+        rot = _resolve_rotation_deg(self.handshake_info, rotation_cfg)
+        n_frames = max(3, min(30, int(frames)))
+        results: list[dict[str, Any]] = []
+
+        for q in qualities:
+            jpg = encode_jpeg_for_ly(
+                base_img,
+                rotation_deg=rot,
+                brightness_pct=brightness_pct,
+                start_quality=int(q),
+            )
+            # Warm up 1 frame before timing
+            if not self.send_jpeg(jpg):  # type: ignore[attr-defined]
+                return {"ok": False, "error": getattr(self, "status_text", "USB 传输中断"), "results": results}
+            samples_ms: list[float] = []
+            write_samples: list[float] = []
+            ack_samples: list[float] = []
+            for _ in range(n_frames):
+                t0 = time.perf_counter()
+                ok = self.send_jpeg(jpg)  # type: ignore[attr-defined]
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                if not ok:
+                    return {"ok": False, "error": getattr(self, "status_text", "USB 传输中断"), "results": results}
+                samples_ms.append(dt_ms)
+                write_samples.append(self.last_write_ms)
+                ack_samples.append(self.last_ack_ms)
+            avg_ms = sum(samples_ms) / len(samples_ms)
+            min_ms = min(samples_ms)
+            max_ms = max(samples_ms)
+            usb_fps = min(float(self.panel_refresh_hz), 1000.0 / max(1.0, avg_ms))
+            results.append(
+                {
+                    "quality": int(q),
+                    "jpeg_bytes": len(jpg),
+                    "jpeg_kb": round(len(jpg) / 1024.0, 1),
+                    "avg_send_ms": round(avg_ms, 2),
+                    "avg_write_ms": round(sum(write_samples) / len(write_samples), 2),
+                    "avg_ack_ms": round(sum(ack_samples) / len(ack_samples), 2),
+                    "min_send_ms": round(min_ms, 2),
+                    "max_send_ms": round(max_ms, 2),
+                    "usb_fps": round(usb_fps, 2),
+                }
+            )
+
+        best = max(results, key=lambda r: (r["usb_fps"], r["quality"])) if results else None
+        # Pick highest quality within 1.5 FPS of max throughput, else fastest
+        recommended = best
+        if results and best is not None:
+            top_fps = best["usb_fps"]
+            near_best = [r for r in results if r["usb_fps"] >= top_fps - 1.5]
+            if near_best:
+                recommended = max(near_best, key=lambda r: r["quality"])
+
+        return {
+            "ok": True,
+            "pid": f"0x{getattr(self, 'pid', PID_LY):04X}",
+            "pm": self.handshake_info.pm if self.handshake_info else 0,
+            "sub": self.handshake_info.sub if self.handshake_info else 0,
+            "panel_refresh_hz": self.panel_refresh_hz,
+            "recommended_quality": recommended["quality"] if recommended else 84,
+            "recommended_max_fps": recommended["usb_fps"] if recommended else 30.0,
+            "results": results,
+        }
 
 
 def _query_registry_interface_guids() -> list[str]:
@@ -426,7 +577,7 @@ def discover_trofeo_devices() -> list[tuple[str, int]]:
     return found
 
 
-class PyUsbLyBackend:
+class PyUsbLyBackend(_UsbTelemetryMixin):
     """Cross-platform libusb/pyusb LY Bulk driver for macOS & Linux (0416:5408 / 0416:5409)."""
 
     def __init__(self) -> None:
@@ -437,6 +588,7 @@ class PyUsbLyBackend:
         self.handshake_info: Optional[HandshakeInfo] = None
         self.status_text: str = "正在探测 USB 屏幕..."
         self.connected: bool = False
+        self._init_telemetry()
 
     def _get_backend(self):
         import usb.backend.libusb1 as libusb1  # type: ignore
@@ -467,6 +619,7 @@ class PyUsbLyBackend:
             self._dev = None
         self.connected = False
         self.handshake_info = None
+        self._reset_telemetry()
 
     def connect(self) -> bool:
         self.close()
@@ -530,6 +683,7 @@ class PyUsbLyBackend:
     def send_jpeg(self, jpeg_bytes: bytes) -> bool:
         if not self.connected or self._dev is None:
             return False
+        t0 = time.perf_counter()
         frame = build_ly_frame_chunks(jpeg_bytes, pid=self.pid)
         total = len(frame)
         pos = 0
@@ -539,7 +693,15 @@ class PyUsbLyBackend:
                 wsize = _USB_WRITE_SIZE if rem >= _USB_WRITE_SIZE else (min(2048, rem) if self.pid == PID_LY else rem)
                 self._dev.write(self._ep_out, frame[pos : pos + wsize], timeout=5000)
                 pos += _USB_WRITE_SIZE
+            t_w = time.perf_counter()
             self._dev.read(self._ep_in, _HANDSHAKE_READ_SIZE, timeout=1000)
+            t_a = time.perf_counter()
+            self._record_send_sample(
+                (t_a - t0) * 1000.0,
+                len(jpeg_bytes),
+                write_ms=(t_w - t0) * 1000.0,
+                ack_ms=(t_a - t_w) * 1000.0,
+            )
             return True
         except Exception as exc:
             self.close()
@@ -547,20 +709,19 @@ class PyUsbLyBackend:
             return False
 
     def send_image(
-        self, img: Image.Image, rotation_cfg: str = "auto", brightness_pct: int = 100
+        self,
+        img: Image.Image,
+        rotation_cfg: str = "auto",
+        brightness_pct: int = 100,
+        start_quality: int = 92,
     ) -> bool:
-        rot = 0
-        if rotation_cfg == "auto":
-            rot = self.handshake_info.auto_rotation if self.handshake_info else 180
-        else:
-            try:
-                rot = int(rotation_cfg) % 360
-            except ValueError:
-                rot = 0
-        return self.send_jpeg(encode_jpeg_for_ly(img, rotation_deg=rot, brightness_pct=brightness_pct))
+        rot = _resolve_rotation_deg(self.handshake_info, rotation_cfg)
+        return self.send_jpeg(
+            encode_jpeg_for_ly(img, rotation_deg=rot, brightness_pct=brightness_pct, start_quality=start_quality)
+        )
 
 
-class WinUsbLyDisplay:
+class WinUsbLyDisplay(_UsbTelemetryMixin):
     """Unified LY Display controller: native WinUSB on Windows, libusb/PyUSB on macOS & Linux."""
 
     def __new__(cls):
@@ -577,6 +738,7 @@ class WinUsbLyDisplay:
         self.handshake_info: Optional[HandshakeInfo] = None
         self.status_text: str = "正在探测 USB 屏幕..."
         self.connected: bool = False
+        self._init_telemetry()
 
     def close(self) -> None:
         if os.name == "nt":
@@ -594,6 +756,7 @@ class WinUsbLyDisplay:
                 self._dev_handle = None
         self.connected = False
         self.handshake_info = None
+        self._reset_telemetry()
 
     def connect(self) -> bool:
         """Discover, open WinUSB handle, query pipes, and execute LY handshake."""
@@ -734,11 +897,17 @@ class WinUsbLyDisplay:
         return buf.raw[: transferred.value]
 
     def send_jpeg(self, jpeg_bytes: bytes) -> bool:
-        """Send one already-encoded JPEG frame over the LY bulk pipeline."""
+        """Send one already-encoded JPEG frame over the LY bulk pipeline (zero-copy per-chunk)."""
         if not self.connected or not self._winusb_handle:
             return False
+        t0 = time.perf_counter()
         frame = build_ly_frame_chunks(jpeg_bytes, pid=self.pid)
         total = len(frame)
+        c_buf = ctypes.create_string_buffer(frame, total)
+        base_addr = ctypes.addressof(c_buf)
+        transferred = wintypes.ULONG(0)
+        winusb_h = ctypes.c_void_p(self._winusb_handle)
+        ep_out = ctypes.c_ubyte(self._ep_out)
         pos = 0
         try:
             while pos < total:
@@ -747,9 +916,26 @@ class WinUsbLyDisplay:
                     wsize = _USB_WRITE_SIZE
                 else:
                     wsize = min(2048, rem) if self.pid == PID_LY else rem
-                self._write_raw(self._ep_out, frame[pos : pos + wsize])
+                ok = _winusb.WinUsb_WritePipe(
+                    winusb_h,
+                    ep_out,
+                    ctypes.c_void_p(base_addr + pos),
+                    wsize,
+                    ctypes.byref(transferred),
+                    None,
+                )
+                if not ok:
+                    raise OSError(f"WinUsb_WritePipe failed (WinError {ctypes.get_last_error()})")
                 pos += _USB_WRITE_SIZE
+            t_w = time.perf_counter()
             self._read_raw(self._ep_in, _HANDSHAKE_READ_SIZE)
+            t_a = time.perf_counter()
+            self._record_send_sample(
+                (t_a - t0) * 1000.0,
+                len(jpeg_bytes),
+                write_ms=(t_w - t0) * 1000.0,
+                ack_ms=(t_a - t_w) * 1000.0,
+            )
             return True
         except Exception as exc:
             log.warning("LY USB send error: %s", exc)
@@ -758,16 +944,18 @@ class WinUsbLyDisplay:
             return False
 
     def send_image(
-        self, img: Image.Image, rotation_cfg: str = "auto", brightness_pct: int = 100
+        self,
+        img: Image.Image,
+        rotation_cfg: str = "auto",
+        brightness_pct: int = 100,
+        start_quality: int = 92,
     ) -> bool:
         """Encode PIL Image with resolved rotation & brightness and push to screen."""
-        rot = 0
-        if rotation_cfg == "auto":
-            rot = self.handshake_info.auto_rotation if self.handshake_info else 180
-        else:
-            try:
-                rot = int(rotation_cfg) % 360
-            except ValueError:
-                rot = 0
-        jpg = encode_jpeg_for_ly(img, rotation_deg=rot, brightness_pct=brightness_pct)
+        rot = _resolve_rotation_deg(self.handshake_info, rotation_cfg)
+        jpg = encode_jpeg_for_ly(
+            img,
+            rotation_deg=rot,
+            brightness_pct=brightness_pct,
+            start_quality=start_quality,
+        )
         return self.send_jpeg(jpg)

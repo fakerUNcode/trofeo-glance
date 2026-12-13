@@ -1,7 +1,11 @@
 """Comprehensive unit, protocol, quota-fix, PetDex, and 24-widget tests for Trofeo Glance v2.0."""
 from __future__ import annotations
 
+import json
+import re
+import shutil
 import struct
+import subprocess
 import tempfile
 import time
 import unittest
@@ -15,11 +19,18 @@ from trofeo_glance.config import ConfigManager, LAYOUT_PRESETS
 from trofeo_glance.design_themes import BUILTIN_THEMES, get_design_theme
 from trofeo_glance.models import AgentQuota, AgentState, AgentStatus, DisplaySnapshot, QuotaWindow, WeatherInfo
 from trofeo_glance.pet_engine import PetEngine
-from trofeo_glance.quota_engine import build_usage_or_budget_quota, configure_budgets, parse_rate_limits_dict, resolve_agent_quota
+from trofeo_glance.quota_engine import (
+    build_usage_or_budget_quota,
+    configure_budgets,
+    extract_antigravity_official_samples,
+    parse_rate_limits_dict,
+    resolve_agent_quota,
+)
 from trofeo_glance.renderer import HEIGHT, WIDTH, render_frame
 from trofeo_glance.renderer.canvas import render_widget_thumbnail
 from trofeo_glance.renderer.icons import render_agent_icon
 from trofeo_glance.renderer.widget_icons import WIDGET_ICON_KEYS, render_widget_icon
+from trofeo_glance.studio_app import _acquire_named_mutex, _release_named_mutex
 from trofeo_glance.usb_ly_driver import (
     PID_LY,
     PID_LY1,
@@ -30,7 +41,7 @@ from trofeo_glance.usb_ly_driver import (
     parse_handshake_reply,
 )
 from trofeo_glance.weather import WeatherService
-from trofeo_glance.web_server import _normalize_hook_payload
+from trofeo_glance.web_server import _STUDIO_HTML, _normalize_hook_payload
 from trofeo_glance.widgets import WIDGET_CATALOG, SystemTelemetry, get_widget_schema
 
 
@@ -312,6 +323,389 @@ class TestGlanceV2(unittest.TestCase):
         img_ring = render_frame(snap, theme_name="cement_frost", layout=lay_ring, pet_engine=pe, telemetry=tel)
         self.assertNotEqual(img_bar.tobytes(), img_ring.tobytes())
         self.assertLess(len(encode_jpeg_for_ly(img_ring)), 450_000)
+
+    def test_studio_html_script_syntax_valid(self) -> None:
+        scripts = re.findall(r"<script>(.*?)</script>", _STUDIO_HTML, re.S)
+        self.assertGreaterEqual(len(scripts), 1)
+        node_bin = shutil.which("node")
+        for js in scripts:
+            if node_bin:
+                with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+                    tf.write(js)
+                    p = tf.name
+                try:
+                    proc = subprocess.run([node_bin, "--check", p], capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                finally:
+                    Path(p).unlink(missing_ok=True)
+            else:
+                self.assertEqual(js.count("{"), js.count("}"))
+
+    def test_quota_engine_direct_import_and_antigravity_official_samples(self) -> None:
+        now = 1_800_000_000.0
+        now_ms = int(now * 1000)
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            (pdir / "account-timeline.json").write_text(
+                json.dumps(
+                    [
+                        {"email": "old@example.com", "sinceMs": now_ms - 500_000},
+                        {"email": "active@example.com", "sinceMs": now_ms - 100_000},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (pdir / "quota-samples.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "old@example.com::gemini-5h",
+                            "resetTimeMs": now_ms + 3600_000,
+                            "lastAt": now_ms - 10_000,
+                            "checkpoints": [{"atMs": now_ms - 10_000, "fraction": 0.99}],
+                        },
+                        {
+                            "id": "active@example.com::gemini-5h",
+                            "resetTimeMs": now_ms + 3600_000,
+                            "lastAt": now_ms - 5_000,
+                            "checkpoints": [{"atMs": now_ms - 5_000, "fraction": 0.324}],
+                        },
+                        {
+                            "id": "active@example.com::claude-5h",
+                            "resetTimeMs": now_ms + 3600_000,
+                            "lastAt": now_ms - 4_000,
+                            "checkpoints": [{"atMs": now_ms - 4_000, "fraction": 0.88}],
+                        },
+                        {
+                            "id": "active@example.com::gemini-weekly",
+                            "resetTimeMs": now_ms + 4 * 86400_000,
+                            "lastAt": now_ms - 5_000,
+                            "checkpoints": [{"atMs": now_ms - 5_000, "fraction": 0.452}],
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            q_gem = extract_antigravity_official_samples(now=now, model_name="gemini-4-neon-high", plugin_dir=pdir)
+            self.assertIsNotNone(q_gem)
+            assert q_gem is not None
+            self.assertTrue(q_gem.is_official)
+            self.assertEqual(q_gem.source, "官方实测")
+            self.assertEqual(q_gem.five_hour.resolved_remaining(), 32.4)
+            self.assertEqual(q_gem.weekly.resolved_remaining(), 45.2)
+            self.assertEqual(q_gem.five_hour.resets_at_ts, (now_ms + 3600_000) / 1000.0)
+
+            q_cl = extract_antigravity_official_samples(now=now, model_name="claude-4-sonnet", plugin_dir=pdir)
+            assert q_cl is not None
+            self.assertEqual(q_cl.five_hour.resolved_remaining(), 88.0)
+
+            # Expired window resets to 100% if recently sampled
+            (pdir / "quota-samples.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "active@example.com::gemini-5h",
+                            "resetTimeMs": now_ms - 60_000,
+                            "lastAt": now_ms - 30_000,
+                            "checkpoints": [{"atMs": now_ms - 30_000, "fraction": 0.1}],
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            q_rst = extract_antigravity_official_samples(now=now, model_name="gemini-4", plugin_dir=pdir)
+            assert q_rst is not None
+            self.assertEqual(q_rst.five_hour.resolved_remaining(), 100.0)
+            self.assertEqual(q_rst.five_hour.reset_text, "新周期已重置")
+
+            # Stale (>24h old & expired) falls back to None
+            (pdir / "quota-samples.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "active@example.com::gemini-5h",
+                            "resetTimeMs": now_ms - 90_000_000,
+                            "lastAt": now_ms - 90_000_000,
+                            "checkpoints": [{"atMs": now_ms - 90_000_000, "fraction": 0.1}],
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            self.assertIsNone(extract_antigravity_official_samples(now=now, model_name="gemini-4", plugin_dir=pdir))
+
+    def test_studio_single_instance_mutex(self) -> None:
+        mname = f"Local\\TrofeoGlanceTestMutex_{int(time.time() * 1000)}"
+        ok1, h1 = _acquire_named_mutex(mname)
+        self.assertTrue(ok1)
+        try:
+            ok2, h2 = _acquire_named_mutex(mname)
+            self.assertFalse(ok2)
+            self.assertIsNone(h2)
+        finally:
+            _release_named_mutex(h1)
+        ok3, h3 = _acquire_named_mutex(mname)
+        self.assertTrue(ok3)
+        _release_named_mutex(h3)
+
+    def test_v3_audiovisual_widgets_and_themes(self) -> None:
+        from trofeo_glance.backdrop_engine import BackdropEngine
+
+        now = time.time()
+        demo = build_demo_agents(now=now)[:2]
+        wx = WeatherInfo(city="杭州市", temp_c=14.0, temp_min_c=9.0, temp_max_c=17.0, condition_zh="小雨", icon_key="rain", location_source="gps", updated_at=now)
+        pe = PetEngine()
+        be = BackdropEngine()
+        tel = SystemTelemetry().sample_once()
+        media = {
+            "title": "Midnight City",
+            "artist": "M83",
+            "is_playing": True,
+            "position_s": 42.0,
+            "duration_s": 240.0,
+            "progress": 0.175,
+            "lyric": "Waiting in a car",
+            "next_lyric": "Waiting for a ride in the dark",
+            "lyric_progress": 0.6,
+            "bars": [0.2 + 0.6 * ((i % 5) / 4.0) for i in range(48)],
+            "peaks": [0.85] * 48,
+        }
+        snap = DisplaySnapshot(now_ts=now, weather=wx, agents=demo, active_index=0)
+        new_types = ("media_stage", "media_vinyl", "audio_spectrum", "lyrics_bar", "living_window", "split_flap_board", "transit_line_bar", "web_widget", "image_sticker")
+        for tid in ("split_flap", "yamanote_lcd"):
+            lay = [{"weight": 0.5, "modules": [{"type": new_types[i]} for i in range(4)]}, {"weight": 0.5, "modules": [{"type": new_types[i]} for i in range(4, 8)]}]
+            img = render_frame(snap, theme_name=tid, layout=lay, backdrop_engine=be, media_state=media, pet_engine=pe, telemetry=tel)
+            self.assertEqual(img.size, (WIDTH, HEIGHT))
+            self.assertLess(len(encode_jpeg_for_ly(img)), 440_000)
+
+        for wt in new_types:
+            th = render_widget_thumbnail(wt, theme_name="split_flap", pet_engine=pe, telemetry=tel)
+            self.assertEqual(th.size, (320, 160))
+        be.close()
+
+    def test_v3_freeform_canvas_and_living_window_backdrop(self) -> None:
+        from trofeo_glance.backdrop_engine import BackdropEngine
+        from trofeo_glance.config import convert_columns_to_freeform, default_layout
+
+        now = time.time()
+        demo = build_demo_agents(now=now)[:2]
+        wx = WeatherInfo(city="杭州市", temp_c=14.0, temp_min_c=9.0, temp_max_c=17.0, condition_zh="小雨", icon_key="rain", location_source="gps", updated_at=now)
+        pe = PetEngine()
+        be = BackdropEngine()
+        snap = DisplaySnapshot(now_ts=now, weather=wx, agents=demo, active_index=0)
+
+        layers = convert_columns_to_freeform(default_layout())
+        self.assertGreaterEqual(len(layers), 3)
+        layers[0]["opacity"] = 0.55
+        layers[0]["borderless"] = True
+
+        img_rain = render_frame(
+            snap,
+            theme_name="apple",
+            layout_mode="freeform",
+            freeform_layers=layers,
+            backdrop={"type": "living_window", "style": "city_window", "weather_override": "rain", "time_override": "night", "dim": 0.1},
+            backdrop_engine=be,
+            pet_engine=pe,
+        )
+        img_sun = render_frame(
+            snap,
+            theme_name="apple",
+            layout_mode="freeform",
+            freeform_layers=layers,
+            backdrop={"type": "living_window", "style": "mountain_sea", "weather_override": "sun", "time_override": "sunset", "dim": 0.0},
+            backdrop_engine=be,
+            pet_engine=pe,
+        )
+        self.assertEqual(img_rain.size, (WIDTH, HEIGHT))
+        self.assertNotEqual(img_rain.tobytes(), img_sun.tobytes())
+        be.close()
+
+    def test_v3_scene_engine_rules_and_urgent_banner(self) -> None:
+        from trofeo_glance.config import default_scenes
+        from trofeo_glance.scene_engine import SceneEngine, UrgentBannerTracker
+
+        scenes = default_scenes()
+        rules = [
+            {"rule_id": "r_fs", "name": "Game", "enabled": True, "match_type": "fullscreen", "value": "", "target_scene_id": "gaming_hud", "debounce_s": 2.0},
+            {"rule_id": "r_mus", "name": "Music", "enabled": True, "match_type": "media_playing", "value": "", "target_scene_id": "music_atmosphere", "debounce_s": 1.0},
+        ]
+        eng = SceneEngine()
+        t0 = 1000.0
+        # Debounce prevents premature switch at t0
+        sc1, _, rsn1 = eng.evaluate(scenes, rules, "default_work", True, False, {"is_fullscreen": True, "fg_process": "game.exe"}, {"is_playing": False}, None, now_ts=t0)
+        self.assertEqual(sc1["scene_id"], "default_work")
+        self.assertEqual(rsn1, "debouncing")
+        # After 2.5s switches to gaming_hud
+        sc2, rid2, _ = eng.evaluate(scenes, rules, "default_work", True, False, {"is_fullscreen": True, "fg_process": "game.exe"}, {"is_playing": False}, None, now_ts=t0 + 2.5)
+        self.assertEqual(sc2["scene_id"], "gaming_hud")
+        self.assertEqual(rid2, "r_fs")
+        # Lock overrides rules
+        sc3, _, rsn3 = eng.evaluate(scenes, rules, "default_work", True, True, {"is_fullscreen": True, "fg_process": "game.exe"}, {"is_playing": True}, None, now_ts=t0 + 4.0)
+        self.assertEqual(sc3["scene_id"], "default_work")
+        self.assertEqual(rsn3, "locked")
+
+        # Urgent AI banner appears on non-agent scene and expires after 5s
+        tracker = UrgentBannerTracker()
+        ag = AgentState(agent_id="ag1", provider="codex", display_name="Codex", status=AgentStatus.NEEDS_APPROVAL, task_title="auth-fix", important_prompt="Approve rm?")
+        b1 = tracker.update([ag], scene_has_agent_stage=False, enabled=True, duration_s=5.0, now_ts=t0)
+        self.assertIsNotNone(b1)
+        snap = DisplaySnapshot(now_ts=t0 + 1.0, weather=WeatherInfo(), agents=[ag])
+        img_banner = render_frame(snap, theme_name="linear", urgent_banner=b1)
+        self.assertEqual(img_banner.size, (WIDTH, HEIGHT))
+        b_exp = tracker.update([ag], scene_has_agent_stage=False, enabled=True, duration_s=5.0, now_ts=t0 + 5.5)
+        self.assertIsNone(b_exp)
+
+    def test_v3_lrc_parser_and_media_service(self) -> None:
+        from trofeo_glance.media_audio import MediaAudioService, parse_lrc, resolve_lrc_line
+
+        lrc = "[00:10.00]First line\n[00:15.50][00:25.00]Chorus line\n[00:20.00]Second line"
+        entries = parse_lrc(lrc)
+        self.assertEqual(len(entries), 4)
+        prev_l, cur_l, next_l, prog = resolve_lrc_line(entries, 16.0, offset_ms=0)
+        self.assertEqual(prev_l, "First line")
+        self.assertEqual(cur_l, "Chorus line")
+        self.assertEqual(next_l, "Second line")
+        self.assertGreater(prog, 0.0)
+
+        svc = MediaAudioService()
+        snap = svc.get()
+        self.assertIn("bars", snap)
+        self.assertEqual(len(snap["bars"]), 48)
+
+    def test_v3_web_widget_templates(self) -> None:
+        from trofeo_glance.web_widget_engine import WEB_WIDGET_TEMPLATES
+
+        for key in ("neon_clock", "starfield_3d", "system_hud", "github_pulse"):
+            self.assertIn(key, WEB_WIDGET_TEMPLATES)
+            self.assertIn("TROFEO_STATE", WEB_WIDGET_TEMPLATES[key]["html"])
+
+    def test_max_fps_config_and_probe_math(self) -> None:
+        from PIL import Image
+        from trofeo_glance.config import AppConfig, MAX_DISPLAY_FPS
+        from trofeo_glance.web_server import FrameBuffer
+
+        self.assertEqual(MAX_DISPLAY_FPS, 60)
+        cfg_max = AppConfig(fps_mode="max", fps=120).sanitized()
+        self.assertEqual(cfg_max.fps_mode, "max")
+        self.assertEqual(cfg_max.fps, 60)
+        cfg_bad = AppConfig(fps_mode="invalid", fps=0).sanitized()
+        self.assertEqual(cfg_bad.fps_mode, "max")
+        self.assertEqual(cfg_bad.fps, 1)
+        cfg_cus = AppConfig(fps_mode="custom", fps=30, smooth_interpolation=False).sanitized()
+        self.assertEqual(cfg_cus.fps_mode, "custom")
+        self.assertEqual(cfg_cus.fps, 30)
+        self.assertFalse(cfg_cus.smooth_interpolation)
+        self.assertTrue(cfg_max.smooth_interpolation)
+
+        img = Image.new("RGB", (1920, 462), (24, 36, 56))
+        j92 = encode_jpeg_for_ly(img, rotation_deg=180, start_quality=92)
+        j76 = encode_jpeg_for_ly(img, rotation_deg=180, start_quality=76)
+        self.assertLessEqual(len(j92), 440_000)
+        self.assertLessEqual(len(j76), len(j92))
+
+        fb = FrameBuffer()
+        snap = DisplaySnapshot(now_ts=time.time(), weather=WeatherInfo(), agents=[])
+        fb.update(img, None, snap)
+        lazy_jpg = fb.get_jpeg()
+        self.assertGreater(len(lazy_jpg), 1000)
+        self.assertEqual(fb.get_jpeg(), lazy_jpg)
+
+    def test_animations_never_accelerate_at_high_fps(self) -> None:
+        from PIL import Image, ImageDraw
+        from trofeo_glance.backdrop_engine import BackdropEngine
+        from trofeo_glance.media_audio import MediaAudioService
+        from trofeo_glance.pet_engine import _load_pet_from_dir
+
+        # 1. Animated GIF pet honors frame durations regardless of sampling rate
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            gif_frames = []
+            for color in ((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255)):
+                fr = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+                ImageDraw.Draw(fr).rectangle([4, 4, 28, 28], fill=color)
+                gif_frames.append(fr)
+            gif_frames[0].save(
+                pdir / "pet.gif",
+                save_all=True,
+                append_images=gif_frames[1:],
+                duration=[200, 200, 200],
+                loop=0,
+            )
+            loaded = _load_pet_from_dir("test_gif", pdir)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded.frame_durs, [0.2, 0.2, 0.2])
+
+            pe = PetEngine()
+            pe._cache["test_gif"] = loaded
+            # Smooth interpolation keeps exact 0.6s cycle period while generating intermediate frames
+            g0 = pe.get_frame("test_gif", AgentStatus.WORKING, 0.01, 48, smooth=True)
+            g_mid = pe.get_frame("test_gif", AgentStatus.WORKING, 0.10, 48, smooth=True)
+            g_cycle = pe.get_frame("test_gif", AgentStatus.WORKING, 0.61, 48, smooth=True)
+            self.assertIsNotNone(g0)
+            self.assertIsNotNone(g_mid)
+            self.assertIsNotNone(g_cycle)
+            assert g0 is not None and g_mid is not None and g_cycle is not None
+            self.assertNotEqual(g0.tobytes(), g_mid.tobytes())
+            self.assertEqual(g0.tobytes(), g_cycle.tobytes())
+
+        # 2. Spritesheet pet plays at original 4.0 fps speed with 60 FPS optical-flow smoothing
+        pe_futaba = PetEngine()
+        futaba = pe_futaba.load_pet("default_futaba")
+        self.assertIsNotNone(futaba)
+        assert futaba is not None
+        self.assertEqual(futaba.fps, 4.0)
+        row1_cycle = len(futaba.frames[1]) / futaba.fps
+
+        # With smooth=False, keyframes hold cleanly across 40ms
+        d1 = pe_futaba.get_frame("default_futaba", AgentStatus.WORKING, 0.01, 100, smooth=False)
+        d2 = pe_futaba.get_frame("default_futaba", AgentStatus.WORKING, 0.05, 100, smooth=False)
+        d3 = pe_futaba.get_frame("default_futaba", AgentStatus.WORKING, 0.28, 100, smooth=False)
+        assert d1 is not None and d2 is not None and d3 is not None
+        self.assertEqual(d1.tobytes(), d2.tobytes())
+        self.assertNotEqual(d1.tobytes(), d3.tobytes())
+
+        # With smooth=True, frames interpolate smoothly within 0..0.25s while keeping exact 1.0x cycle
+        s_a = pe_futaba.get_frame("default_futaba", AgentStatus.WORKING, 0.01, 100, smooth=True)
+        s_b = pe_futaba.get_frame("default_futaba", AgentStatus.WORKING, 0.07, 100, smooth=True)
+        s_c = pe_futaba.get_frame("default_futaba", AgentStatus.WORKING, 0.14, 100, smooth=True)
+        s_cycle = pe_futaba.get_frame("default_futaba", AgentStatus.WORKING, 0.01 + row1_cycle, 100, smooth=True)
+        assert s_a is not None and s_b is not None and s_c is not None and s_cycle is not None
+        self.assertEqual(s_a.size, s_b.size)
+        self.assertNotEqual(s_a.tobytes(), s_b.tobytes())
+        self.assertNotEqual(s_b.tobytes(), s_c.tobytes())
+        self.assertEqual(s_a.tobytes(), s_cycle.tobytes())
+
+        # 3. Vinyl phase accumulates only while playing and holds angle on pause (no reset to 0)
+        svc = MediaAudioService()
+        svc._media["is_playing"] = True
+        svc._vinyl_last_mono = time.monotonic() - 0.1
+        s1 = svc.get()
+        p1 = s1["vinyl_phase_s"]
+        self.assertGreater(p1, 0.05)
+        svc._media["is_playing"] = False
+        svc._vinyl_last_mono = time.monotonic() - 0.1
+        s2 = svc.get()
+        self.assertAlmostEqual(s2["vinyl_phase_s"], p1, places=5)
+
+        snap = DisplaySnapshot(now_ts=1000.0, weather=WeatherInfo(), agents=[])
+        lay = [{"weight": 1.0, "modules": [{"type": "media_vinyl"}]}]
+        img_play = render_frame(snap, theme_name="linear", layout=lay, media_state={"title": "A", "artist": "B", "is_playing": True, "vinyl_phase_s": 2.0})
+        snap.now_ts = 1005.0
+        img_pause = render_frame(snap, theme_name="linear", layout=lay, media_state={"title": "A", "artist": "B", "is_playing": False, "vinyl_phase_s": 2.0})
+        self.assertEqual(img_play.tobytes(), img_pause.tobytes())
+
+        # 4. BackdropEngine animated sticker honors exact duration
+        be = BackdropEngine()
+        be._sticker_anim[("dummy", 64, 64, "contain")] = (
+            [Image.new("RGBA", (64, 64), (10, 0, 0, 255)), Image.new("RGBA", (64, 64), (0, 200, 0, 255))],
+            [0.25, 0.25],
+        )
+        fr0 = be._pick_anim_frame(*be._sticker_anim[("dummy", 64, 64, "contain")], now_ts=0.10)
+        fr1 = be._pick_anim_frame(*be._sticker_anim[("dummy", 64, 64, "contain")], now_ts=0.35)
+        self.assertNotEqual(fr0.tobytes(), fr1.tobytes())
+        be.close()
 
 
 if __name__ == "__main__":
