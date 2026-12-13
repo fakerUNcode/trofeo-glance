@@ -23,6 +23,8 @@ python3 -m PyInstaller --noconfirm --clean --onefile --windowed \
   --add-data "trofeo_glance/assets:trofeo_glance/assets" \
   "${EXTRA_BIN[@]}" \
   --hidden-import usb.backend.libusb1 \
+  --hidden-import numpy \
+  --hidden-import zstandard \
   run_daemon.py
 
 python3 -m PyInstaller --noconfirm --clean --windowed \

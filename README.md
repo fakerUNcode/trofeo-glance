@@ -1,14 +1,15 @@
-# Trofeo Glance v2.1 — 利民 TROFEO VISION 9.16 LCD 跨平台智控与设计工坊
+# Trofeo Glance v3.0.0 — 利民 TROFEO VISION 9.16 LCD 跨平台智控与设计工坊
 
 支持 **Windows（原生 WinUSB 免驱）** 与 **macOS（libusb / PyUSB）** 驱动 **利民（Thermalright）TROFEO VISION 9.16 LCD WHITE（1920×462，`0416:5408`）**。
 
 ## 核心特性
 
-- **公司级独特设计语言主题**：内置水泥白磨砂（匹配白色喷漆外壳）、Google Gemini、Apple Liquid Glass、Claude Paper、Figma Canvas、Vercel Geist、Stripe Mesh、Linear Dark 等 `VoltAgent/awesome-design-md` 精选设计语言。
-- **官方矢量品牌图标 + 固定任务状态字色**：集成官方矢量商标，任务状态短语与重要提示词字色始终严格按运行状态变化，不随主题改变。
-- **多项目 1:1 分屏 & Board 看板**：2 个项目自动 **1:1 左右分屏**，3+ 自动滚动；Board 实时展示当前模型、工作 Step 与 5h/周额度或真实用量。
-- **极简拖拽 Studio + 25 个组件预览图**：组件预览图直接拖入任意分栏，支持垂直分割、调节屏幕亮度（15%–100%）、佐仓双叶默认宠物与自定义导入。
-- **关闭窗口依然生效**：静默后台守护进程维持硬件帧流并支持开机自启。
+- **硬件最大帧率自适应 + 原速 60 帧丝滑补帧**：支持 `--probe-fps` 与 Studio 一键实测硬件 USB 吞吐上限，采用 WinUSB 零拷贝发送与异步单槽推流；支持 `fps_mode: "max"` 自动跑满屏幕硬件上限，并通过 **预乘 Alpha 双向光流补帧**（宠物）、**`vinyl_phase_s` 恒速旋转 + 暂停定格**（黑胶）、**静态底图缓存 + 原速插帧**（昼夜全景窗/GIF/视频）实现 1.0× 原速播放且绝不加速。
+- **自由画布与动态背景引擎**：支持分栏网格与自由像素画布双模式，内置真实天气昼夜全景窗（晴/雨/雪/雾 + 昼/夜/黄昏）、GIF/WebP/视频背景与自由贴纸。
+- **多场景自动化引擎 + AI 紧急事件横幅**：支持按前台进程、窗口标题、全屏游戏、音乐播放、键鼠闲置、天气与时段自动防抖切换场景，并在非 AI 场景自动弹出 5 秒顶部紧急审批/报错提示横幅。
+- **黑胶歌词频谱 & 离屏 Web 插件**：原生对接 Windows SMTC 媒体信息、WASAPI Loopback 48 频段实时频谱、本地/在线 LRC 同步歌词，以及 Edge/Chrome 离屏 WebView 3D 星海/HTML 插件。
+- **公司级独特设计语言主题 + 多项目 1:1 分屏**：内置水泥白磨砂、Google Gemini、Apple Liquid Glass、Claude Paper、Figma Canvas、Vercel Geist、Stripe Mesh、Linear Dark、机场翻牌、山手线电车等 24+ 主题，官方矢量品牌图标，2 个项目自动 **1:1 左右分屏**，实时展示模型、工作 Step 与 5h/周额度。
+- **静默后台守护 + 开机自启**：关闭 Studio 窗口依然维持硬件帧流与 HTTP 预览/MJPEG 推流（`/frame.jpg`、`/stream.mjpg`）。
 
 ## 快速开始
 

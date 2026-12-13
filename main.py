@@ -19,7 +19,7 @@ from trofeo_glance.widgets import SystemTelemetry
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Trofeo Glance v2.0 — 利民 9.16 LCD 智能看板")
+    parser = argparse.ArgumentParser(description="Trofeo Glance v3.0.0 — 利民 9.16 LCD 智能看板")
     parser.add_argument("--studio", action="store_true", help="打开原生桌面 GUI 设计器")
     parser.add_argument("--port", type=int, default=None, help="HTTP 端口")
     parser.add_argument("--no-usb", action="store_true", help="禁用 WinUSB 直驱")
