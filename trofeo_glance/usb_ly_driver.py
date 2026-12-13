@@ -411,6 +411,45 @@ if os.name == "nt":
             ("Interval", ctypes.c_ubyte),
         ]
 
+    class _WINUSB_SETUP_PACKET(ctypes.Structure):
+        _pack_ = 1
+        _fields_ = [
+            ("RequestType", ctypes.c_ubyte),
+            ("Request", ctypes.c_ubyte),
+            ("Value", wintypes.USHORT),
+            ("Index", wintypes.USHORT),
+            ("Length", wintypes.USHORT),
+        ]
+
+    class _SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", wintypes.ULONG),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wintypes.LPCWSTR),
+            ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIcon", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
+
+    _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    _shell32.IsUserAnAdmin.argtypes = []
+    _shell32.IsUserAnAdmin.restype = wintypes.BOOL
+    _shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_SHELLEXECUTEINFOW)]
+    _shell32.ShellExecuteExW.restype = wintypes.BOOL
+    _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    _kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+
     _setupapi.SetupDiGetClassDevsW.argtypes = [
         ctypes.POINTER(_GUID),
         wintypes.LPCWSTR,
@@ -501,6 +540,109 @@ if os.name == "nt":
     _winusb.WinUsb_ResetPipe.restype = wintypes.BOOL
     _winusb.WinUsb_FlushPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
     _winusb.WinUsb_FlushPipe.restype = wintypes.BOOL
+    _winusb.WinUsb_AbortPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+    _winusb.WinUsb_AbortPipe.restype = wintypes.BOOL
+    _winusb.WinUsb_SetCurrentAlternateSetting.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+    _winusb.WinUsb_SetCurrentAlternateSetting.restype = wintypes.BOOL
+    _winusb.WinUsb_ControlTransfer.argtypes = [
+        ctypes.c_void_p,
+        _WINUSB_SETUP_PACKET,
+        ctypes.c_void_p,
+        wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+        ctypes.c_void_p,
+    ]
+    _winusb.WinUsb_ControlTransfer.restype = wintypes.BOOL
+
+
+def device_path_to_instance_id(dev_path: str) -> str:
+    """Convert a WinUSB interface path (\\\\?\\usb#vid_0416&pid_5408#...) to PnP InstanceId."""
+    raw = (dev_path or "").strip()
+    if raw.startswith(("\\\\?\\", "\\\\.\\")):
+        raw = raw[4:]
+    parts = [p for p in raw.split("#") if p]
+    if len(parts) >= 3 and parts[0].lower() == "usb":
+        return f"{parts[0].upper()}\\{parts[1].upper()}\\{parts[2].upper()}"
+    return ""
+
+
+def _find_connected_pnp_instance_id() -> str:
+    if os.name != "nt":
+        return ""
+    for dev_path, _pid in discover_trofeo_devices():
+        iid = device_path_to_instance_id(dev_path)
+        if iid:
+            return iid
+    try:
+        out = subprocess.check_output(
+            ["pnputil", "/enum-devices", "/connected"],
+            text=True,
+            creationflags=0x08000000,
+            timeout=4,
+        )
+        for line in out.splitlines():
+            if "VID_0416&PID_5408" in line.upper() or "VID_0416&PID_5409" in line.upper():
+                if ":" in line:
+                    return line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def restart_usb_pnp_device(instance_id: str, allow_uac: bool = True) -> tuple[bool, str]:
+    """Restart the Windows USB PnP node (equivalent to unplugging & replugging the USB cable)."""
+    if os.name != "nt":
+        return False, "仅 Windows 支持 pnputil 设备重启"
+    iid = (instance_id or "").strip() or _find_connected_pnp_instance_id()
+    if not iid:
+        return False, "未找到利民 USB 设备实例 ID"
+
+    is_admin = False
+    try:
+        is_admin = bool(_shell32.IsUserAnAdmin())
+    except Exception:
+        pass
+
+    if is_admin:
+        try:
+            proc = subprocess.run(
+                ["pnputil", "/restart-device", iid],
+                capture_output=True,
+                text=True,
+                creationflags=0x08000000,
+                timeout=12,
+            )
+            if proc.returncode == 0:
+                return True, f"已重启 USB 设备节点 ({iid})"
+            msg = (proc.stderr or proc.stdout or f"returncode={proc.returncode}").strip()
+            return False, f"pnputil 重启失败: {msg}"
+        except Exception as exc:
+            return False, f"pnputil 执行异常: {exc}"
+
+    if not allow_uac:
+        return False, "需要管理员权限执行 USB 端口软重启（请在桌面端点击一键唤醒并确认授权）"
+
+    sei = _SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(_SHELLEXECUTEINFOW)
+    sei.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = "pnputil.exe"
+    sei.lpParameters = f'/restart-device "{iid}"'
+    sei.nShow = 0  # SW_HIDE
+    if not _shell32.ShellExecuteExW(ctypes.byref(sei)):
+        err = ctypes.get_last_error()
+        return False, "用户取消了管理员授权" if err == 1223 else f"提权执行失败 (WinError {err})"
+    if sei.hProcess:
+        try:
+            _kernel32.WaitForSingleObject(sei.hProcess, 12000)
+            code = wintypes.DWORD(1)
+            _kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(code))
+            if code.value == 0:
+                return True, f"已通过系统端口软重启唤醒 USB 设备 ({iid})"
+            return False, f"USB 设备重启返回码 {code.value}"
+        finally:
+            _kernel32.CloseHandle(sei.hProcess)
+    return True, f"已触发 USB 设备重启 ({iid})"
 
 
 def _parse_guid(guid_str: str) -> "_GUID":
@@ -667,8 +809,15 @@ class PyUsbLyBackend(_UsbTelemetryMixin):
             )
             self._ep_out = ep_out.bEndpointAddress if ep_out else 0x01
             self._ep_in = ep_in.bEndpointAddress if ep_in else 0x81
-            dev.write(self._ep_out, build_handshake_packet(), timeout=5000)
-            reply = bytes(dev.read(self._ep_in, _HANDSHAKE_READ_SIZE, timeout=1000))
+            try:
+                dev.write(self._ep_out, build_handshake_packet(), timeout=2000)
+                reply = bytes(dev.read(self._ep_in, _HANDSHAKE_READ_SIZE, timeout=1000))
+            except Exception:
+                dev.reset()
+                time.sleep(0.25)
+                dev.set_configuration()
+                dev.write(self._ep_out, build_handshake_packet(), timeout=2000)
+                reply = bytes(dev.read(self._ep_in, _HANDSHAKE_READ_SIZE, timeout=1000))
             info = parse_handshake_reply(reply, pid=self.pid)
         except Exception as exc:
             try:
@@ -683,6 +832,19 @@ class PyUsbLyBackend(_UsbTelemetryMixin):
         self.connected = True
         self.status_text = f"已连接 Trofeo 9.16 (0x{self.pid:04X} · PM={info.pm} · SUB={info.sub})"
         return True
+
+    def wake_device(self, allow_os_restart: bool = True) -> dict[str, Any]:
+        """Attempt software USB reset and handshake recovery on macOS/Linux."""
+        if self._dev is not None:
+            try:
+                self._dev.reset()
+                time.sleep(0.5)
+            except Exception:
+                pass
+        self.close()
+        if self.connect():
+            return {"ok": True, "method": "libusb_reset", "status_text": self.status_text}
+        return {"ok": False, "method": "libusb_reset", "error": self.status_text}
 
     def send_jpeg(self, jpeg_bytes: bytes) -> bool:
         if not self.connected or self._dev is None:
@@ -739,6 +901,8 @@ class WinUsbLyDisplay(_UsbTelemetryMixin):
         self._ep_out: int = 0x01
         self._ep_in: int = 0x81
         self.pid: int = PID_LY
+        self.device_path: str = ""
+        self.instance_id: str = ""
         self.handshake_info: Optional[HandshakeInfo] = None
         self.status_text: str = "正在探测 USB 屏幕..."
         self.connected: bool = False
@@ -776,6 +940,8 @@ class WinUsbLyDisplay(_UsbTelemetryMixin):
 
         path, pid = devices[0]
         self.pid = pid
+        self.device_path = path
+        self.instance_id = device_path_to_instance_id(path) or self.instance_id
 
         handle = _kernel32.CreateFileW(
             path,
@@ -811,6 +977,7 @@ class WinUsbLyDisplay(_UsbTelemetryMixin):
             self.status_text = "未找到可用的 USB Bulk 端点"
             return False
 
+        self._drain_in_pipe()
         self._reset_pipes()
         self._set_pipe_timeout(self._ep_out, 1500)
         self._set_pipe_timeout(self._ep_in, 1000)
@@ -820,8 +987,7 @@ class WinUsbLyDisplay(_UsbTelemetryMixin):
                 self._write_raw(self._ep_out, build_handshake_packet())
                 reply = self._read_raw(self._ep_in, _HANDSHAKE_READ_SIZE)
             except OSError:
-                self._reset_pipes()
-                time.sleep(0.08)
+                self._soft_reset_device()
                 self._write_raw(self._ep_out, build_handshake_packet())
                 reply = self._read_raw(self._ep_in, _HANDSHAKE_READ_SIZE)
             info = parse_handshake_reply(reply, pid=self.pid)
@@ -869,6 +1035,19 @@ class WinUsbLyDisplay(_UsbTelemetryMixin):
         self._ep_in = ep_in
         return True
 
+    def _drain_in_pipe(self, max_reads: int = 3) -> None:
+        if os.name != "nt" or not self._winusb_handle:
+            return
+        self._set_pipe_timeout(self._ep_in, 120)
+        try:
+            for _ in range(max_reads):
+                try:
+                    self._read_raw(self._ep_in, _HANDSHAKE_READ_SIZE)
+                except OSError:
+                    break
+        finally:
+            self._set_pipe_timeout(self._ep_in, 1000)
+
     def _reset_pipes(self) -> None:
         if os.name != "nt" or not self._winusb_handle:
             return
@@ -879,6 +1058,61 @@ class WinUsbLyDisplay(_UsbTelemetryMixin):
             _winusb.WinUsb_FlushPipe(wh, ctypes.c_ubyte(self._ep_in))
         except Exception:
             pass
+
+    def _soft_reset_device(self) -> None:
+        """4-stage non-elevated USB recovery: abort -> drain MCU IN FIFO -> reset/flush -> EP0 control reset."""
+        if os.name != "nt" or not self._winusb_handle:
+            return
+        wh = ctypes.c_void_p(self._winusb_handle)
+        try:
+            _winusb.WinUsb_AbortPipe(wh, ctypes.c_ubyte(self._ep_out))
+            _winusb.WinUsb_AbortPipe(wh, ctypes.c_ubyte(self._ep_in))
+        except Exception:
+            pass
+        self._drain_in_pipe()
+        self._reset_pipes()
+        try:
+            pkt_cfg = _WINUSB_SETUP_PACKET(0x00, 0x09, 1, 0, 0)  # SET_CONFIGURATION(1)
+            tx = wintypes.ULONG(0)
+            _winusb.WinUsb_ControlTransfer(wh, pkt_cfg, None, 0, ctypes.byref(tx), None)
+            _winusb.WinUsb_SetCurrentAlternateSetting(wh, ctypes.c_ubyte(0))
+            pkt_if = _WINUSB_SETUP_PACKET(0x01, 0x0B, 0, 0, 0)  # SET_INTERFACE(0, 0)
+            _winusb.WinUsb_ControlTransfer(wh, pkt_if, None, 0, ctypes.byref(tx), None)
+        except Exception:
+            pass
+        self._reset_pipes()
+        time.sleep(0.12)
+
+    def wake_device(self, allow_os_restart: bool = True) -> dict[str, Any]:
+        """Multi-stage wake recovery: soft WinUSB/EP0 reset first, then PnP device restart if needed."""
+        self.close()
+        if self.connect():
+            return {"ok": True, "method": "soft_reset", "status_text": self.status_text}
+
+        if not allow_os_restart:
+            return {"ok": False, "method": "soft_reset", "error": self.status_text}
+
+        iid = self.instance_id or _find_connected_pnp_instance_id()
+        ok_rst, msg = restart_usb_pnp_device(iid, allow_uac=True)
+        if not ok_rst:
+            return {"ok": False, "method": "pnp_restart", "error": msg, "instance_id": iid}
+
+        time.sleep(1.8)
+        for _ in range(3):
+            if self.connect():
+                return {
+                    "ok": True,
+                    "method": "pnp_restart",
+                    "instance_id": iid,
+                    "status_text": self.status_text,
+                }
+            time.sleep(0.8)
+        return {
+            "ok": False,
+            "method": "pnp_restart",
+            "instance_id": iid,
+            "error": self.status_text or "设备重启后仍未响应握手，请尝试重新插拔 USB-C 线",
+        }
 
     def _set_pipe_timeout(self, pipe_id: int, timeout_ms: int) -> None:
         val = wintypes.ULONG(timeout_ms)

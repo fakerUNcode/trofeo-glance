@@ -813,6 +813,25 @@ class TestGlanceV2(unittest.TestCase):
             self.assertEqual(res[0], "上海")
             self.assertAlmostEqual(res[1], 31.23, places=2)
 
+    def test_usb_instance_id_and_wake_api(self) -> None:
+        from unittest.mock import patch
+        from trofeo_glance.usb_ly_driver import WinUsbLyDisplay, device_path_to_instance_id
+
+        dev_path = r"\\?\usb#vid_0416&pid_5408#2025fedfabbf#{3876e417-e089-4bcc-bbf8-47aba55e46fb}"
+        self.assertEqual(device_path_to_instance_id(dev_path), r"USB\VID_0416&PID_5408\2025FEDFABBF")
+        self.assertEqual(device_path_to_instance_id(""), "")
+
+        drv = WinUsbLyDisplay()
+        with patch.object(drv, "connect", return_value=True):
+            res = drv.wake_device(allow_os_restart=False)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["method"], "soft_reset")
+
+        with patch.object(drv, "connect", return_value=False):
+            res2 = drv.wake_device(allow_os_restart=False)
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["method"], "soft_reset")
+
 
 if __name__ == "__main__":
     unittest.main()

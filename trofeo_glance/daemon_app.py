@@ -63,9 +63,12 @@ class _AsyncUsbPusher:
     def stop(self) -> None:
         with self._cond:
             self._pending = None
+            deadline = time.monotonic() + 0.9
+            while self._busy_sending and time.monotonic() < deadline:
+                self._cond.wait(timeout=0.05)
             self._cond.notify_all()
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
+            self._thread.join(timeout=1.2)
 
     def reset_metrics(self) -> None:
         self.usb_fps_ema = 0.0
@@ -99,6 +102,23 @@ class _AsyncUsbPusher:
             )
             if report.get("ok") and report.get("recommended_max_fps"):
                 self.usb_max_fps = float(report["recommended_max_fps"])
+            return report
+        finally:
+            with self._cond:
+                self._probe_active = False
+                self._cond.notify_all()
+
+    def run_wake(self, allow_os_restart: bool = True) -> dict:
+        with self._cond:
+            self._probe_active = True
+            self._pending = None
+            deadline = time.monotonic() + 2.0
+            while self._busy_sending and time.monotonic() < deadline:
+                self._cond.wait(timeout=0.05)
+        try:
+            report = self._usb.wake_device(allow_os_restart=allow_os_restart)
+            if report.get("ok"):
+                self.reset_metrics()
             return report
         finally:
             with self._cond:
@@ -148,7 +168,7 @@ class _AsyncUsbPusher:
                     self._cond.notify_all()
 
 
-def _create_tray_icon(stop_cb, studio_cb, toggle_lock_cb=None) -> None:
+def _create_tray_icon(stop_cb, studio_cb, toggle_lock_cb=None, wake_cb=None) -> None:
     try:
         import pystray  # type: ignore
 
@@ -161,6 +181,8 @@ def _create_tray_icon(stop_cb, studio_cb, toggle_lock_cb=None) -> None:
         items = [
             pystray.MenuItem("打开 Trofeo Glance Studio", lambda _i, _m: studio_cb(), default=True),
         ]
+        if wake_cb is not None:
+            items.append(pystray.MenuItem("⚡ 一键唤醒屏幕", lambda _i, _m: threading.Thread(target=wake_cb, daemon=True).start()))
         if toggle_lock_cb is not None:
             items.append(pystray.MenuItem("切换场景锁定 / 自动切换", lambda _i, _m: toggle_lock_cb()))
         items.append(pystray.MenuItem("退出后台屏幕服务", lambda _i, _m: stop_cb()))
@@ -265,6 +287,23 @@ def run_daemon(
         sample_img = frame_buf.get_image()
         return usb_pusher.run_probe(sample_img, c_cur.rotation, c_cur.brightness)
 
+    def on_wake_usb() -> dict:
+        c_cur = cfg_mgr.get()
+        if not c_cur.usb_enabled:
+            cfg_mgr.update({"usb_enabled": True})
+            c_cur = cfg_mgr.get()
+        res = usb_pusher.run_wake(allow_os_restart=True)
+        if res.get("ok"):
+            cur_img = frame_buf.get_image()
+            if cur_img is not None:
+                rot = (
+                    (usb.handshake_info.auto_rotation if usb.handshake_info else 180)
+                    if c_cur.rotation == "auto"
+                    else int(c_cur.rotation)
+                )
+                usb_pusher.submit(cur_img, rot, c_cur.brightness, start_quality=92)
+        return res
+
     try:
         server = start_web_server(
             cfg.http_host,
@@ -275,6 +314,7 @@ def run_daemon(
             pet_engine=pet_engine,
             on_config_updated=on_cfg_change,
             on_probe_fps=on_probe_fps,
+            on_wake_usb=on_wake_usb,
             media_audio=media_audio,
             context_watcher=context_watcher,
             web_widget_engine=web_widget_engine,
@@ -320,7 +360,7 @@ def run_daemon(
     if with_tray and (os.name == "nt" or sys.platform == "darwin"):
         threading.Thread(
             target=_create_tray_icon,
-            args=(stop_event.set, _launch_studio, _toggle_scene_lock),
+            args=(stop_event.set, _launch_studio, _toggle_scene_lock, on_wake_usb),
             daemon=True,
         ).start()
 

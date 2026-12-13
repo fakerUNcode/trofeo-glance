@@ -19,7 +19,7 @@ from trofeo_glance.widgets import SystemTelemetry
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Trofeo Glance v3.1.0 — 利民 9.16 LCD 智能看板")
+    parser = argparse.ArgumentParser(description="Trofeo Glance v3.1.1 — 利民 9.16 LCD 智能看板")
     parser.add_argument("--studio", action="store_true", help="打开原生桌面 GUI 设计器")
     parser.add_argument("--port", type=int, default=None, help="HTTP 端口")
     parser.add_argument("--no-usb", action="store_true", help="禁用 WinUSB 直驱")
@@ -29,7 +29,18 @@ def main() -> int:
     parser.add_argument("--rotation", choices=["auto", "0", "90", "180", "270"], default=None)
     parser.add_argument("--render-sample", type=str, default=None, help="仅渲染单帧到指定路径并退出")
     parser.add_argument("--probe-fps", action="store_true", help="探测当前 USB 屏幕硬件支持的最大帧率并退出")
+    parser.add_argument("--wake-usb", action="store_true", help="软件唤醒 / 复位卡死的 USB 屏幕并退出")
+    parser.add_argument("--no-uac", action="store_true", help="配合 --wake-usb 使用，仅执行免提权软复位")
     args = parser.parse_args()
+
+    if args.wake_usb:
+        from trofeo_glance.usb_ly_driver import WinUsbLyDisplay
+
+        usb = WinUsbLyDisplay()
+        report = usb.wake_device(allow_os_restart=(not args.no_uac))
+        usb.close()
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report.get("ok") else 1
 
     if args.probe_fps:
         from trofeo_glance.usb_ly_driver import WinUsbLyDisplay

@@ -295,6 +295,7 @@ _STUDIO_HTML = """<!doctype html>
     </div>
     <div class="row">
       <div class="pill"><span id="usbDot" class="dot"></span><span id="usbText">检测中</span></div>
+      <button id="wakeUsbBtn" class="btn" onclick="wakeUsbScreen()" title="软件复位并唤醒卡死的 USB 副屏（等效重插）">⚡ 唤醒屏幕</button>
       <button class="btn" onclick="stepCarousel(-1)">◀</button>
       <button class="btn" onclick="stepCarousel(1)">▶</button>
       <button class="btn" id="demoBtn" onclick="toggleDemo()">演示</button>
@@ -516,7 +517,10 @@ _STUDIO_HTML = """<!doctype html>
         </div>
         <div class="row" style="margin-top:8px;justify-content:space-between;">
           <button id="smoothInterpBtn" class="chip-toggle on" onclick="toggleSmoothInterp()">✓ 原速 60 帧丝滑补帧</button>
-          <button class="btn" onclick="probeHardwareFps()">探测屏幕最大帧率</button>
+          <div class="row">
+            <button class="btn" onclick="wakeUsbScreen()">⚡ 一键唤醒屏幕</button>
+            <button class="btn" onclick="probeHardwareFps()">探测屏幕最大帧率</button>
+          </div>
         </div>
         <div id="probeResult" style="font-size:11px;color:var(--muted);margin-top:4px;text-align:right;">—</div>
         <div class="row" style="margin-top:8px;align-items:flex-end;">
@@ -560,7 +564,7 @@ _STUDIO_HTML = """<!doctype html>
         </div>
         <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line);">
           <div class="row" style="justify-content:space-between;">
-            <span style="font-size:12px;font-weight:600;">软件版本 <span id="curVerLbl">v3.1.0</span></span>
+            <span style="font-size:12px;font-weight:600;">软件版本 <span id="curVerLbl">v3.1.1</span></span>
             <div class="row">
               <button id="autoUpdBtn" class="chip-toggle on" onclick="toggleAutoUpdate()">✓ 自动推送更新</button>
               <button class="btn" onclick="checkForUpdates()">检查更新</button>
@@ -666,6 +670,11 @@ async function loadState() {
     const usbTxtEl = document.getElementById('usbText');
     usbTxtEl.textContent = usbLbl;
     usbTxtEl.parentElement.title = `面板 ${pf.panel_refresh_hz||60}Hz | 目标 ${pf.target_fps||'-'} FPS | USB实测上限 ${pf.usb_max_fps||'-'} FPS | 渲染 ${pf.render_ms||'-'}ms | USB ${pf.usb_ms||'-'}ms (写 ${pf.usb_write_ms||'-'}ms + 回执 ${pf.usb_ack_ms||'-'}ms, ${pf.jpeg_kb||'-'}KB)`;
+    const wakeBtn = document.getElementById('wakeUsbBtn');
+    if (wakeBtn && !wakeBtn.disabled) {
+      wakeBtn.style.borderColor = s.usb_connected ? '' : 'var(--warn)';
+      wakeBtn.style.color = s.usb_connected ? '' : 'var(--warn)';
+    }
     if (s.config && !curCfg.theme) {
       applyConfigToLocal(s.config);
     }
@@ -1783,6 +1792,29 @@ async function saveHwCfg() {
     media_lyrics_offset_ms: Number(document.getElementById('media_lyrics_offset_ms').value || 0),
   });
 }
+async function wakeUsbScreen() {
+  const btn = document.getElementById('wakeUsbBtn');
+  const pr = document.getElementById('probeResult');
+  if (btn) { btn.disabled = true; btn.textContent = '唤醒中…'; }
+  if (pr) pr.textContent = '正在执行 USB 软件复位唤醒（若首次软复位无效将尝试系统端口重插）…';
+  try {
+    const r = await fetch('/api/usb/wake', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const d = await r.json();
+    if (d.ok) {
+      if (pr) pr.textContent = `✓ 唤醒成功 (${d.method || 'ok'}): ${d.status_text || ''}`;
+      if (btn) { btn.textContent = '✓ 已唤醒'; setTimeout(() => { btn.textContent = '⚡ 唤醒屏幕'; }, 1800); }
+      loadState();
+    } else {
+      if (pr) pr.textContent = `唤醒未成功: ${d.error || '请尝试重插 USB-C 线'}`;
+      if (btn) btn.textContent = '⚡ 唤醒屏幕';
+    }
+  } catch (e) {
+    if (pr) pr.textContent = '唤醒请求失败';
+    if (btn) btn.textContent = '⚡ 唤醒屏幕';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
 async function probeHardwareFps() {
   const el = document.getElementById('probeResult');
   el.textContent = '正在实测 USB 屏幕硬件最大帧率...';
@@ -1945,6 +1977,7 @@ def start_web_server(
     pet_engine: Optional[PetEngine] = None,
     on_config_updated: Optional[Callable[[], None]] = None,
     on_probe_fps: Optional[Callable[[], dict[str, Any]]] = None,
+    on_wake_usb: Optional[Callable[[], dict[str, Any]]] = None,
     media_audio: Optional[Any] = None,
     context_watcher: Optional[Any] = None,
     web_widget_engine: Optional[Any] = None,
@@ -2309,6 +2342,11 @@ def start_web_server(
                         self._send_json(HTTPStatus.OK, {"ok": False, "error": "当前模式不支持硬件帧率探测"})
                     else:
                         self._send_json(HTTPStatus.OK, on_probe_fps())
+                elif path == "/api/usb/wake":
+                    if on_wake_usb is None:
+                        self._send_json(HTTPStatus.OK, {"ok": False, "error": "当前模式不支持 USB 唤醒"})
+                    else:
+                        self._send_json(HTTPStatus.OK, on_wake_usb())
                 elif path == "/api/update/check":
                     st = update_service.check_now(manual=True) if update_service else {"has_update": False}
                     self._send_json(HTTPStatus.OK, {"ok": True, "update": st})
