@@ -4,6 +4,8 @@ from __future__ import annotations
 import ctypes
 from datetime import datetime
 import os
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Optional
@@ -122,6 +124,20 @@ class ContextWatcher:
                     idle_s = elapsed_ms / 1000.0
             except Exception:
                 pass
+        elif sys.platform == "darwin":
+            try:
+                out = subprocess.check_output(
+                    [
+                        "osascript",
+                        "-e",
+                        'tell application "System Events" to get name of first application process whose frontmost is true',
+                    ],
+                    text=True,
+                    timeout=1.5,
+                ).strip()
+                fg_proc = out.lower()
+            except Exception:
+                pass
 
         snap = {
             "fg_process": fg_proc,
@@ -184,7 +200,16 @@ def rule_matches(
                 return False
         return True
     if mtype == "media_playing":
-        return bool(media_state.get("is_playing"))
+        app_nm = str(media_state.get("app_name") or "").lower()
+        if bool(media_state.get("is_playing")):
+            if val:
+                tokens = [t.strip() for t in val.split(",") if t.strip()]
+                return any(t in app_nm for t in tokens)
+            return True
+        # Fallback for desktop music players without SMTC: running music app + active audio signal
+        if not val and bool(media_state.get("music_app_active")) and float(media_state.get("rms") or 0.0) >= 0.015:
+            return True
+        return False
     if mtype == "idle":
         try:
             thresh = float(val or 300.0)

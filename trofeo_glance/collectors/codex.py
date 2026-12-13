@@ -117,7 +117,7 @@ class CodexCollector:
             upd = float(updated_at or 0)
             age = max(0.0, now - upd)
             is_live = tid in active_ids or (codex_running and age < 90)
-            if not is_live and age > recent_window_s:
+            if not is_live:
                 continue
 
             t_status, snippet, recent_steps = _latest_turn_snippet(tid)
@@ -128,10 +128,8 @@ class CodexCollector:
                 status = AgentStatus.ERROR
             elif tid in active_ids or t_status in ("running", "in_progress", "pending"):
                 status = AgentStatus.WORKING
-            elif is_live:
-                status = AgentStatus.WORKING
             else:
-                status = AgentStatus.DONE
+                status = AgentStatus.WORKING
 
             ws = extract_workspace_name(cwd)
 
@@ -144,8 +142,8 @@ class CodexCollector:
                     display_name="Codex",
                     status=status,
                     task_title=clean_prompt_text(title or "Codex 会话", max_len=64),
-                    important_prompt=snippet or "正在执行任务…",
-                    elapsed_s=age if is_live else 0.0,
+                    important_prompt=snippet or "",
+                    elapsed_s=age,
                     model_name=str(model or "Codex"),
                     workspace=ws,
                     step_count=max(1, int(tokens_used or 0) // 10000),

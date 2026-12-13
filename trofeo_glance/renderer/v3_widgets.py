@@ -213,6 +213,7 @@ def render_v3_widget(
     _truncate = helpers["truncate"]
     _tw = helpers["text_width"]
     _bar = helpers["progress_bar"]
+    _lh = helpers.get("line_height") or (lambda f, m=1.32, fl=16: max(fl, int(round(getattr(f, "size", 16) * m))))
 
     opts: dict[str, Any] = mod.get("opts") or {}
     media: dict[str, Any] = ctx.get("media_state") or {}
@@ -245,7 +246,7 @@ def render_v3_widget(
             tx0 = ix
 
         tw_avail = max(80, rx - tx0)
-        f_title = _fit_font(draw, title, theme, 32 if h >= 240 else 24, 16, tw_avail - 64, 42, prefer_num=False)
+        f_title = _fit_font(draw, title, theme, 30 if h >= 240 else 22, 14, tw_avail - 64, 44, prefer_num=False)
         draw.text((tx0, y + pad), _truncate(draw, title, f_title, tw_avail - 58), font=f_title, fill=hex_to_rgba(theme.ink_primary))
 
         # Status badge
@@ -257,21 +258,21 @@ def render_v3_widget(
 
         f_art = _load_font("cjk_reg", 17 if h >= 220 else 14)
         sub_line = f"{artist}   {_fmt_mmss(pos_s)} / {_fmt_mmss(dur_s)}" if dur_s > 0 else artist
-        cur_y = y + pad + int(_fit_font(draw, title, theme, 32, 16, tw_avail, 42, prefer_num=False).size if hasattr(f_title, "size") else 28) + 8
+        cur_y = y + pad + _lh(f_title, 1.25, 26) + 4
         draw.text((tx0, cur_y), _truncate(draw, sub_line, f_art, tw_avail), font=f_art, fill=hex_to_rgba(theme.ink_secondary))
-        cur_y += 28
+        cur_y += _lh(f_art, 1.4, 22)
 
         if bool(opts.get("show_lyrics", True)):
             cur_l = str(media.get("lyric") or "").strip()
             next_l = str(media.get("next_lyric") or "").strip()
             if cur_l:
-                f_ly = _fit_font(draw, cur_l, theme, 26 if h >= 260 else 20, 14, tw_avail, 34, prefer_num=False)
-                draw.text((tx0, cur_y + 4), _truncate(draw, cur_l, f_ly, tw_avail), font=f_ly, fill=hex_to_rgba(theme.accent_primary))
-                cur_y += 34
+                f_ly = _fit_font(draw, cur_l, theme, 24 if h >= 260 else 18, 13, tw_avail, 36, prefer_num=False)
+                draw.text((tx0, cur_y + 2), _truncate(draw, cur_l, f_ly, tw_avail), font=f_ly, fill=hex_to_rgba(theme.accent_primary))
+                cur_y += _lh(f_ly, 1.32, 24)
                 if next_l and cur_y + 24 < y + h - pad - 40:
-                    f_nl = _load_font("cjk_reg", 16)
+                    f_nl = _load_font("cjk_reg", 15)
                     draw.text((tx0, cur_y), _truncate(draw, next_l, f_nl, tw_avail), font=f_nl, fill=hex_to_rgba(theme.ink_muted))
-                    cur_y += 24
+                    cur_y += _lh(f_nl, 1.35, 20)
 
         prog_h = 16 if bool(opts.get("show_progress", True)) else 0
         if prog_h:
@@ -306,9 +307,9 @@ def render_v3_widget(
         ty = (y + pad + 12) if w >= h * 1.4 else (cy + disc_r + 12)
         tw_a = max(40, rx - tx)
         if bool(opts.get("show_title", True)) and ty + 20 < y + h:
-            f_t = _fit_font(draw, title, theme, 24, 14, tw_a, 32, prefer_num=False)
+            f_t = _fit_font(draw, title, theme, 24, 13, tw_a, 34, prefer_num=False)
             draw.text((tx, ty), _truncate(draw, title, f_t, tw_a), font=f_t, fill=hex_to_rgba(theme.ink_primary))
-            ty += 30
+            ty += _lh(f_t, 1.32, 24)
         if bool(opts.get("show_artist", True)) and ty + 18 < y + h:
             f_a = _load_font("cjk_reg", 15)
             draw.text((tx, ty), _truncate(draw, artist, f_a, tw_a), font=f_a, fill=hex_to_rgba(theme.ink_secondary))
@@ -349,23 +350,24 @@ def render_v3_widget(
             hdr = f"{t_s} · {a_s}" if a_s else t_s
             f_h = _load_font("cjk_reg", 15)
             draw.text((ix, top_y), _truncate(draw, hdr, f_h, bw), font=f_h, fill=hex_to_rgba(theme.ink_muted))
-            top_y += 26
+            top_y += _lh(f_h, 1.45, 22)
         cur_l = str(media.get("lyric") or "").strip() or (f"♪ {media.get('title')}" if media.get("title") else "等待播放带歌词曲目…")
         next_l = str(media.get("next_lyric") or "").strip()
         rem_h = max(24, y + h - pad - top_y)
-        f_cur = _fit_font(draw, cur_l, theme, 34 if style == "hero_single" else 28, 15, bw, max(26, int(rem_h * 0.56)), prefer_num=False)
-        cy_l = top_y + (max(0, (rem_h - 36) // 2) if (style == "hero_single" or not next_l) else 6)
+        f_cur = _fit_font(draw, cur_l, theme, 32 if style == "hero_single" else 26, 14, bw, max(24, int(rem_h * 0.56)), prefer_num=False)
+        cur_h = _lh(f_cur, 1.28, 26)
+        cy_l = top_y + (max(0, (rem_h - cur_h) // 2) if (style == "hero_single" or not next_l) else 4)
         fit_cur = _truncate(draw, cur_l, f_cur, bw)
         draw.text((ix, cy_l), fit_cur, font=f_cur, fill=hex_to_rgba(theme.ink_primary if style == "karaoke" else theme.accent_primary))
         if style == "karaoke":
             lp = max(0.0, min(1.0, float(media.get("lyric_progress") or 0.5)))
             clip_w = max(1, int(_tw(draw, fit_cur, f_cur) * lp))
-            overlay = Image.new("RGBA", (bw, 48), (0, 0, 0, 0))
+            overlay = Image.new("RGBA", (bw, cur_h + 10), (0, 0, 0, 0))
             ImageDraw.Draw(overlay).text((0, 0), fit_cur, font=f_cur, fill=hex_to_rgba(theme.accent_primary))
-            canvas.alpha_composite(overlay.crop((0, 0, min(bw, clip_w), 48)), (ix, cy_l))
-        if next_l and style != "hero_single" and cy_l + 40 < y + h - pad:
-            f_nx = _load_font("cjk_reg", 17)
-            draw.text((ix, cy_l + 40), _truncate(draw, next_l, f_nx, bw), font=f_nx, fill=hex_to_rgba(theme.ink_muted))
+            canvas.alpha_composite(overlay.crop((0, 0, min(bw, clip_w), cur_h + 10)), (ix, cy_l))
+        if next_l and style != "hero_single" and cy_l + cur_h + 18 < y + h - pad:
+            f_nx = _load_font("cjk_reg", 16)
+            draw.text((ix, cy_l + cur_h + 4), _truncate(draw, next_l, f_nx, bw), font=f_nx, fill=hex_to_rgba(theme.ink_muted))
         return True
 
     if mtype == "living_window":
@@ -451,9 +453,18 @@ def render_v3_widget(
             line_name = "POMODORO"
             active_idx = (int(snap.now_ts // 300)) % len(stations)
         else:
-            stations = list(ag.recent_steps[-5:]) if ag and ag.recent_steps else ["接收指令", "分析代码", "执行修改", "验证结果"]
-            line_name = f"{ag.display_name.upper()} EXPRESS" if ag else "JY01 山手線"
-            active_idx = max(0, len(stations) - 1)
+            if ag and ag.recent_steps:
+                stations = list(ag.recent_steps[-5:])
+                line_name = f"{ag.display_name.upper()} EXPRESS"
+                active_idx = max(0, len(stations) - 1)
+            elif ag:
+                stations = [ag.task_title or "运行中", ag.status.zh_label]
+                line_name = f"{ag.display_name.upper()} EXPRESS"
+                active_idx = 0
+            else:
+                stations = ["当前无任务", "等待启动"]
+                line_name = "AGENT LINE"
+                active_idx = 0
 
         if bool(opts.get("show_title", True)):
             draw.rounded_rectangle([ix, y + pad, rx, y + pad + 32], radius=8, fill=line_col)

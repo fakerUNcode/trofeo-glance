@@ -92,7 +92,7 @@ class AntigravityCollector:
 
         now = time.time()
         procs = running_process_names()
-        agy_proc_running = "antigravity.exe" in procs
+        agy_proc_running = any("antigravity" in p for p in procs)
 
         try:
             con = sqlite3.connect(f"file:{_SUMMARIES_DB}?mode=ro", uri=True, timeout=0.5)
@@ -127,22 +127,19 @@ class AntigravityCollector:
             age = max(0.0, now - mod_ts)
             is_running = (raw_status == "CASCADE_RUN_STATUS_RUNNING" or bool(not_fully_idle)) and agy_proc_running
 
-            if not is_running and age > recent_window_s:
+            if not is_running:
                 continue
 
             prompt, model, last_step_ts, total_tokens, recent_steps = _inspect_transcript(conv_id)
             if not prompt and preview:
                 prompt = format_clean_digest(str(preview), max_len=320)
 
-            if is_running:
-                if prompt.startswith("等待确认"):
-                    status = AgentStatus.NEEDS_INPUT
-                elif last_step_ts and (now - last_step_ts) > 300:
-                    status = AgentStatus.STALE
-                else:
-                    status = AgentStatus.WORKING
+            if prompt.startswith("等待确认"):
+                status = AgentStatus.NEEDS_INPUT
+            elif last_step_ts and (now - last_step_ts) > 300:
+                status = AgentStatus.STALE
             else:
-                status = AgentStatus.DONE
+                status = AgentStatus.WORKING
 
             ws_name = extract_workspace_name(ws_uris)
 
@@ -161,8 +158,8 @@ class AntigravityCollector:
                     display_name="Antigravity",
                     status=status,
                     task_title=clean_prompt_text(title or "Antigravity 会话", max_len=64),
-                    important_prompt=prompt or "正在处理当前工作区任务…",
-                    elapsed_s=age if is_running else 0.0,
+                    important_prompt=prompt or "",
+                    elapsed_s=age,
                     model_name=model or "Gemini Agent",
                     workspace=ws_name,
                     step_count=int(step_count or 0),

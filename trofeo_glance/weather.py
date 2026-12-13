@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 import threading
@@ -14,11 +15,14 @@ from typing import Optional
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from .config import get_app_data_dir
 from .models import WeatherInfo
 
 log = logging.getLogger(__name__)
 
-_CACHE_PATH = Path(__file__).resolve().parent.parent / "weather_cache.json"
+
+def _cache_path() -> Path:
+    return get_app_data_dir() / "weather_cache.json"
 
 _WMO_MAP: dict[int, tuple[str, str]] = {
     0: ("晴", "sun"),
@@ -67,16 +71,51 @@ _CITY_ZH_FALLBACK: dict[str, str] = {
 }
 
 
+def _ssl_context() -> Optional[ssl.SSLContext]:
+    try:
+        import certifi  # type: ignore
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return None
+
+
 def _http_json(url: str, timeout: float = 6.0) -> dict:
     req = Request(
         url,
         headers={
-            "User-Agent": "TrofeoGlance/1.0",
+            "User-Agent": "TrofeoGlance/3.1",
             "Accept": "application/json",
         },
     )
-    with urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    ctx = _ssl_context()
+    try:
+        with urlopen(req, timeout=timeout, context=ctx) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        # On macOS / Linux frozen bundles without cert store, fall back to system curl (uses Keychain/system CA)
+        if sys.platform in ("darwin", "linux") or os.name != "nt":
+            try:
+                curl_bin = "/usr/bin/curl" if os.path.exists("/usr/bin/curl") else "curl"
+                out = subprocess.check_output(
+                    [
+                        curl_bin,
+                        "-sSL",
+                        "--max-time",
+                        str(max(2, int(round(timeout)))),
+                        "-H",
+                        "User-Agent: TrofeoGlance/3.1",
+                        "-H",
+                        "Accept: application/json",
+                        url,
+                    ],
+                    text=True,
+                    timeout=timeout + 2.0,
+                )
+                return json.loads(out)
+            except Exception:
+                pass
+        raise exc
 
 
 def map_wmo(code: int, is_day: bool = True) -> tuple[str, str]:
@@ -101,9 +140,10 @@ class WeatherService:
         self._thread: Optional[threading.Thread] = None
 
     def _load_cache(self) -> WeatherInfo:
-        if _CACHE_PATH.exists():
+        cp = _cache_path()
+        if cp.exists():
             try:
-                raw = json.loads(_CACHE_PATH.read_text(encoding="utf-8"))
+                raw = json.loads(cp.read_text(encoding="utf-8"))
                 return WeatherInfo(
                     city=raw.get("city", "定位中"),
                     temp_c=raw.get("temp_c"),
@@ -122,7 +162,9 @@ class WeatherService:
 
     def _save_cache(self, info: WeatherInfo) -> None:
         try:
-            _CACHE_PATH.write_text(
+            cp = _cache_path()
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_text(
                 json.dumps(info.to_dict(), ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
@@ -258,20 +300,22 @@ class WeatherService:
             return None
 
     def _geolocate_macos_gps(self) -> Optional[tuple[str, float, float]]:
-        """Query macOS CoreLocation if CoreLocationCLI or swift helper is available."""
-        try:
-            out = subprocess.check_output(
-                ["CoreLocationCLI", "-format", "%latitude,%longitude", "-once"],
-                text=True,
-                timeout=6,
-            ).strip()
-            if "," in out:
-                lat_s, lon_s = out.split(",", 1)
-                lat, lon = float(lat_s), float(lon_s)
-                city = self._reverse_geocode(lat, lon) or f"{lat:.2f}, {lon:.2f}"
-                return city, lat, lon
-        except Exception:
-            pass
+        """Query macOS CoreLocation if CoreLocationCLI is installed."""
+        for cli in ("CoreLocationCLI", "/opt/homebrew/bin/CoreLocationCLI", "/usr/local/bin/CoreLocationCLI"):
+            try:
+                out = subprocess.check_output(
+                    [cli, "-format", "%latitude,%longitude", "-once"],
+                    text=True,
+                    timeout=6,
+                ).strip()
+                if "," in out:
+                    lat_s, lon_s = out.split(",", 1)
+                    lat, lon = float(lat_s), float(lon_s)
+                    city = self._reverse_geocode(lat, lon) or f"{lat:.2f}, {lon:.2f}"
+                    log.info("macOS CoreLocation 定位成功: %s (%.4f, %.4f)", city, lat, lon)
+                    return city, lat, lon
+            except Exception:
+                continue
         return None
 
     def _reverse_geocode(self, lat: float, lon: float) -> Optional[str]:
@@ -305,10 +349,29 @@ class WeatherService:
 
     def _geolocate_ip(self) -> Optional[tuple[str, float, float]]:
         try:
+            d = _http_json("https://ipwho.is/", timeout=5.0)
+            if d.get("success") and "latitude" in d and "longitude" in d:
+                raw_city = str(d.get("city") or d.get("region") or "本地")
+                city = _CITY_ZH_FALLBACK.get(raw_city, raw_city)
+                log.info("IP 定位成功 (ipwho.is): %s", city)
+                return city, float(d["latitude"]), float(d["longitude"])
+        except Exception:
+            pass
+        try:
             d = _http_json("http://ip-api.com/json/?lang=zh-CN", timeout=5.0)
             if d.get("status") == "success" and "lat" in d and "lon" in d:
                 city = str(d.get("city") or d.get("regionName") or "本地")
+                log.info("IP 定位成功 (ip-api): %s", city)
                 return city, float(d["lat"]), float(d["lon"])
+        except Exception:
+            pass
+        try:
+            d = _http_json("https://get.geojs.io/v1/ip/geo.json", timeout=5.0)
+            if "latitude" in d and "longitude" in d:
+                raw_city = str(d.get("city") or d.get("region") or "本地")
+                city = _CITY_ZH_FALLBACK.get(raw_city, raw_city)
+                log.info("IP 定位成功 (geojs): %s", city)
+                return city, float(d["latitude"]), float(d["longitude"])
         except Exception:
             pass
         try:
@@ -317,9 +380,21 @@ class WeatherService:
             if len(loc) == 2:
                 raw_city = str(d.get("city") or "本地")
                 city = _CITY_ZH_FALLBACK.get(raw_city, raw_city)
+                log.info("IP 定位成功 (ipinfo): %s", city)
                 return city, float(loc[0]), float(loc[1])
         except Exception:
             pass
+        try:
+            d = _http_json("https://whois.pconline.com.cn/ipJson.jsp?json=true", timeout=5.0)
+            city_raw = str(d.get("city") or d.get("pro") or "").strip()
+            if city_raw:
+                geo = self._geocode_city(city_raw)
+                if geo:
+                    log.info("IP 定位成功 (pconline): %s", geo[0])
+                    return geo
+        except Exception:
+            pass
+        log.warning("所有 IP/GPS 定位均失败，将尝试 wttr.in 或使用缓存")
         return None
 
     def _geocode_city(self, city: str) -> Optional[tuple[str, float, float]]:

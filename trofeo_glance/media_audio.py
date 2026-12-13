@@ -9,6 +9,8 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Optional
@@ -108,6 +110,8 @@ class MediaAudioService:
         self._audio_backend: str = "init"
         self._vinyl_phase_s: float = 0.0
         self._vinyl_last_mono: float = time.monotonic()
+        self._music_proc_active: bool = False
+        self._last_proc_check: float = 0.0
 
         self._media: dict[str, Any] = {
             "title": "",
@@ -115,6 +119,7 @@ class MediaAudioService:
             "album": "",
             "app_name": "",
             "is_playing": False,
+            "music_app_active": False,
             "position_s": 0.0,
             "duration_s": 0.0,
             "progress": 0.0,
@@ -146,6 +151,13 @@ class MediaAudioService:
             if not self._audio_thread or not self._audio_thread.is_alive():
                 self._audio_thread = threading.Thread(target=self._run_audio_loop, name="wasapi-fft", daemon=True)
                 self._audio_thread.start()
+        elif sys.platform == "darwin":
+            if not self._smtc_thread or not self._smtc_thread.is_alive():
+                self._smtc_thread = threading.Thread(target=self._run_macos_media_loop, name="macos-media-poller", daemon=True)
+                self._smtc_thread.start()
+            with self._lock:
+                self._audio_backend = "macos_applescript"
+                self._media["audio_backend"] = "macos_applescript"
         else:
             with self._lock:
                 self._audio_backend = "unsupported"
@@ -181,6 +193,7 @@ class MediaAudioService:
             out["bars"] = list(self._bars)
             out["peaks"] = list(self._peaks)
             out["rms"] = float(self._rms)
+            out["music_app_active"] = bool(self._music_proc_active)
             out["audio_backend"] = self._audio_backend
             out.pop("_pos_anchor", None)
             out.pop("_pos_anchor_ts", None)
@@ -299,6 +312,103 @@ class MediaAudioService:
                 if self._active_lrc_key == key and lrc_text:
                     self._active_lrc_entries = parse_lrc(lrc_text)
 
+    def _refresh_music_proc_flag(self) -> bool:
+        now_m = time.monotonic()
+        if (now_m - self._last_proc_check) < 2.0:
+            return self._music_proc_active
+        self._last_proc_check = now_m
+        music_keys = (
+            "cloudmusic",
+            "qqmusic",
+            "spotify",
+            "applemusic",
+            "kugou",
+            "kuwo",
+            "lx-music",
+            "yesplaymusic",
+            "foobar2000",
+            "musicbee",
+            "aimp",
+            "potplayer",
+            "vlc",
+        )
+        hit = False
+        try:
+            import psutil  # type: ignore
+
+            for p in psutil.process_iter(["name"]):
+                nm = str(p.info.get("name") or "").lower()
+                if nm and any(k in nm for k in music_keys):
+                    hit = True
+                    break
+        except Exception:
+            pass
+        self._music_proc_active = hit
+        return hit
+
+    def _run_macos_media_loop(self) -> None:
+        script = (
+            'tell application "System Events"\n'
+            '  set procs to name of every process\n'
+            'end tell\n'
+            'if procs contains "Spotify" then\n'
+            '  tell application "Spotify"\n'
+            '    if player state is playing then\n'
+            '      return "Spotify||playing||" & (name of current track) & "||" & (artist of current track) & "||" & (album of current track) & "||" & (player position as string) & "||" & ((duration of current track) / 1000 as string)\n'
+            '    end if\n'
+            '  end tell\n'
+            'end if\n'
+            'if procs contains "Music" then\n'
+            '  tell application "Music"\n'
+            '    if player state is playing then\n'
+            '      return "Music||playing||" & (name of current track) & "||" & (artist of current track) & "||" & (album of current track) & "||" & (player position as string) & "||" & (duration of current track as string)\n'
+            '    end if\n'
+            '  end tell\n'
+            'end if\n'
+            'return ""'
+        )
+        while not self._stop.is_set():
+            try:
+                self._refresh_music_proc_flag()
+                out = subprocess.check_output(["osascript", "-e", script], text=True, timeout=2.5).strip()
+                now = time.time()
+                if out and "||" in out:
+                    parts = out.split("||")
+                    app_nm = parts[0] if len(parts) > 0 else "Music"
+                    is_pl = (parts[1] == "playing") if len(parts) > 1 else False
+                    title = parts[2].strip() if len(parts) > 2 else ""
+                    artist = parts[3].strip() if len(parts) > 3 else ""
+                    album = parts[4].strip() if len(parts) > 4 else ""
+                    try:
+                        pos_s = float(parts[5]) if len(parts) > 5 else 0.0
+                    except ValueError:
+                        pos_s = 0.0
+                    try:
+                        dur_s = float(parts[6]) if len(parts) > 6 else 0.0
+                    except ValueError:
+                        dur_s = 0.0
+                    with self._lock:
+                        self._media.update(
+                            {
+                                "title": title,
+                                "artist": artist,
+                                "album": album,
+                                "app_name": app_nm,
+                                "is_playing": is_pl,
+                                "duration_s": max(0.0, dur_s),
+                                "_pos_anchor": max(0.0, pos_s),
+                                "_pos_anchor_ts": now,
+                                "updated_at": now,
+                            }
+                        )
+                    self._ensure_lyrics_for_track(title, artist, max(0.0, dur_s))
+                else:
+                    with self._lock:
+                        self._media["is_playing"] = False
+            except Exception as exc:
+                log.debug("macOS media poll error: %s", exc)
+            self._stop.wait(1.0)
+
     def _run_smtc_loop(self) -> None:
         try:
             asyncio.run(self._smtc_async_loop())
@@ -316,15 +426,49 @@ class MediaAudioService:
             log.info("WinRT SMTC unavailable: %s", exc)
             return
 
+        music_apps = (
+            "cloudmusic",
+            "qqmusic",
+            "spotify",
+            "applemusic",
+            "music",
+            "kugou",
+            "kuwo",
+            "lx-music",
+            "yesplaymusic",
+            "foobar",
+            "musicbee",
+            "aimp",
+            "potplayer",
+        )
         mgr = None
         while not self._stop.is_set():
             try:
+                self._refresh_music_proc_flag()
                 if mgr is None:
                     mgr = await SessionMgr.request_async()
-                session = mgr.get_current_session()
+                cur_session = mgr.get_current_session()
+                sessions = list(mgr.get_sessions() or [])
+                if cur_session is not None and not sessions:
+                    sessions = [cur_session]
+
+                session = None
+                best_score = -1
+                cur_id = str(cur_session.source_app_user_model_id or "") if cur_session else ""
+                for s in sessions:
+                    try:
+                        pb_s = s.get_playback_info()
+                        playing_s = bool(pb_s and pb_s.playback_status == PlayStatus.PLAYING)
+                        aid = str(s.source_app_user_model_id or "").lower()
+                        is_mus = any(k in aid for k in music_apps)
+                        score = (100 if playing_s else 0) + (20 if is_mus else 0) + (5 if aid == cur_id.lower() else 0)
+                        if score > best_score:
+                            best_score = score
+                            session = s
+                    except Exception:
+                        continue
                 if session is None:
-                    sessions = mgr.get_sessions()
-                    session = sessions[0] if sessions and len(sessions) > 0 else None
+                    session = cur_session
 
                 if session is None:
                     with self._lock:

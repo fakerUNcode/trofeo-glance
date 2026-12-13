@@ -203,7 +203,15 @@ _STUDIO_HTML = """<!doctype html>
   .dot { width:8px; height:8px; border-radius:50%; background:var(--muted); }
   .dot.ok { background:var(--ok); } .dot.warn { background:var(--warn); }
   .glass-card { background:var(--glass); backdrop-filter:blur(16px); border:1px solid var(--border); border-radius:18px; padding:14px; box-shadow:0 8px 24px rgba(30,35,40,.06); margin-bottom:12px; }
-  .preview-img { width:100%; height:auto; display:block; border-radius:12px; aspect-ratio:1920/462; object-fit:contain; background:#e4e5e0; }
+  .preview-wrap { position:relative; }
+  .preview-img { width:100%; height:auto; display:block; border-radius:12px; aspect-ratio:1920/462; object-fit:fill; background:#e4e5e0; }
+  .preview-overlay { position:absolute; inset:0; border-radius:12px; overflow:hidden; pointer-events:none; }
+  .preview-overlay.active { pointer-events:auto; }
+  .preview-bar { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:8px; font-size:12px; color:var(--muted); flex-wrap:wrap; }
+  .upd-banner { display:none; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:11px 16px; border-radius:14px; background:linear-gradient(135deg,#eff6ff,#f5f3ff); border:1.5px solid #93c5fd; margin-bottom:12px; box-shadow:0 6px 18px rgba(26,115,232,.10); }
+  .upd-banner.show { display:flex; }
+  .upd-prog { width:160px; height:7px; border-radius:99px; background:#dbeafe; overflow:hidden; display:none; }
+  .upd-prog-bar { height:100%; width:0%; background:var(--accent); transition:width .2s; }
   .tabs { display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap; }
   .tab-btn { padding:8px 20px; border-radius:11px; border:1px solid var(--line); background:rgba(255,255,255,0.68); color:var(--muted); font-weight:600; font-size:13px; cursor:pointer; transition:.15s; }
   .tab-btn.active { background:var(--accent); color:#fff; border-color:var(--accent); }
@@ -234,9 +242,10 @@ _STUDIO_HTML = """<!doctype html>
   .backdrop-strip { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:10px 12px; border-radius:12px; background:rgba(248,250,252,0.86); border:1px solid var(--line); margin-bottom:10px; }
   .ff-stage { position:relative; width:100%; aspect-ratio:1920/462; border-radius:12px; overflow:hidden; border:2px solid #94a3b8; background:#0f172a; user-select:none; margin-bottom:10px; }
   .ff-underlay { position:absolute; inset:0; width:100%; height:100%; object-fit:fill; opacity:0.65; pointer-events:none; }
-  .ff-layer { position:absolute; border:2px solid rgba(255,255,255,0.75); background:rgba(26,115,232,0.16); border-radius:8px; cursor:move; display:flex; align-items:flex-start; justify-content:space-between; padding:4px 6px; color:#fff; text-shadow:0 1px 3px rgba(0,0,0,.85); font-size:11px; font-weight:700; overflow:hidden; }
-  .ff-layer.selected { border-color:#f59e0b; background:rgba(245,158,11,0.22); box-shadow:0 0 0 2px rgba(245,158,11,.35); }
-  .ff-resize { position:absolute; right:0; bottom:0; width:14px; height:14px; background:#f59e0b; cursor:nwse-resize; border-top-left-radius:4px; }
+  .ff-layer { position:absolute; border:1.5px dashed rgba(255,255,255,0.68); background:rgba(26,115,232,0.08); border-radius:8px; cursor:move; display:flex; align-items:flex-start; justify-content:space-between; padding:3px 6px; color:#fff; text-shadow:0 1px 3px rgba(0,0,0,.95); font-size:11px; font-weight:700; overflow:hidden; transition:background .1s, border-color .1s; }
+  .ff-layer:hover { background:rgba(26,115,232,0.18); border-color:#fff; }
+  .ff-layer.selected { border:2px solid #f59e0b; background:rgba(245,158,11,0.18); box-shadow:0 0 0 2px rgba(245,158,11,.35); }
+  .ff-resize { position:absolute; right:0; bottom:0; width:14px; height:14px; background:#f59e0b; cursor:nwse-resize; border-top-left-radius:4px; opacity:0.85; }
 
   /* Scenes & Rules */
   .scenes-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(215px,1fr)); gap:10px; margin:10px 0 14px; }
@@ -292,8 +301,30 @@ _STUDIO_HTML = """<!doctype html>
     </div>
   </header>
 
+  <div id="updateBanner" class="upd-banner">
+    <div class="row" style="gap:10px;">
+      <b id="updTitle" style="color:#1e3a8a;font-size:13px;">发现新版本</b>
+      <span id="updDesc" style="font-size:12px;color:#475569;"></span>
+      <div id="updProgWrap" class="upd-prog"><div id="updProgBar" class="upd-prog-bar"></div></div>
+    </div>
+    <div class="row">
+      <button id="updInstallBtn" class="btn primary" style="padding:5px 12px;font-size:12px;" onclick="installUpdate()">一键下载安装</button>
+      <button id="updIgnoreBtn" class="btn" style="padding:5px 10px;font-size:12px;" onclick="ignoreUpdate()">忽略此版本</button>
+      <button class="btn" style="padding:5px 9px;font-size:12px;" onclick="dismissUpdateBanner()">稍后</button>
+    </div>
+  </div>
+
   <div class="glass-card">
-    <img id="preview" class="preview-img" src="/frame.jpg" alt="Preview" />
+    <div id="previewWrap" class="preview-wrap">
+      <img id="preview" class="preview-img" src="/frame.jpg" alt="Preview" />
+      <div id="topFfOverlay" class="preview-overlay"></div>
+    </div>
+    <div class="preview-bar">
+      <span id="dragHintLbl">提示：开启自由画布后，可直接在上方屏幕预览中鼠标拖拽时钟、宠物和任意卡片的位置与大小</span>
+      <div class="row">
+        <button id="topFreeDragBtn" class="chip-toggle" onclick="toggleTopFreeDrag()">开启全元素鼠标拖拽</button>
+      </div>
+    </div>
   </div>
 
   <div class="tabs">
@@ -488,6 +519,13 @@ _STUDIO_HTML = """<!doctype html>
           <button class="btn" onclick="probeHardwareFps()">探测屏幕最大帧率</button>
         </div>
         <div id="probeResult" style="font-size:11px;color:var(--muted);margin-top:4px;text-align:right;">—</div>
+        <div class="row" style="margin-top:8px;align-items:flex-end;">
+          <div style="flex:1">
+            <label>小屏字号缩放 <span id="fontScaleLbl">100%</span></label>
+            <input id="font_scale" type="range" min="75" max="150" step="5" value="100" oninput="document.getElementById('fontScaleLbl').textContent=this.value+'%'" onchange="saveHwCfg()" />
+          </div>
+          <button id="fontBoldBtn" class="chip-toggle" onclick="toggleGlobalBold()">全局字体加粗</button>
+        </div>
         <div class="row" style="margin-top:6px;">
           <div style="flex:1">
             <label>方向</label>
@@ -519,6 +557,16 @@ _STUDIO_HTML = """<!doctype html>
         <div class="row" style="margin-top:12px;justify-content:space-between;">
           <span style="font-size:12px;font-weight:600;">开机静默自启</span>
           <button id="autoStartBtn" class="btn primary" onclick="toggleAutostart()">...</button>
+        </div>
+        <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line);">
+          <div class="row" style="justify-content:space-between;">
+            <span style="font-size:12px;font-weight:600;">软件版本 <span id="curVerLbl">v3.1.0</span></span>
+            <div class="row">
+              <button id="autoUpdBtn" class="chip-toggle on" onclick="toggleAutoUpdate()">✓ 自动推送更新</button>
+              <button class="btn" onclick="checkForUpdates()">检查更新</button>
+            </div>
+          </div>
+          <div id="updSetMsg" style="font-size:11px;color:var(--muted);margin-top:6px;">—</div>
         </div>
       </div>
 
@@ -562,6 +610,37 @@ let themesLoaded = false;
 let dragPayload = null;
 let selLoc = {colIdx: 1, modIdx: 0};
 let selLayerIdx = 0;
+let updateDismissedVer = '';
+let lastDragClientY = -1;
+let autoScrollRaf = null;
+
+function startDragAutoScroll() {
+  if (autoScrollRaf) return;
+  const tick = () => {
+    if (!dragPayload) { autoScrollRaf = null; return; }
+    if (lastDragClientY >= 0) {
+      if (lastDragClientY < 165) {
+        window.scrollBy(0, -Math.max(6, Math.round((165 - lastDragClientY) * 0.24)));
+      } else if (lastDragClientY > window.innerHeight - 120) {
+        window.scrollBy(0, Math.max(6, Math.round((lastDragClientY - (window.innerHeight - 120)) * 0.24)));
+      }
+    }
+    autoScrollRaf = requestAnimationFrame(tick);
+  };
+  autoScrollRaf = requestAnimationFrame(tick);
+}
+function stopDragAutoScroll() {
+  lastDragClientY = -1;
+  if (autoScrollRaf) { cancelAnimationFrame(autoScrollRaf); autoScrollRaf = null; }
+}
+window.addEventListener('dragover', (e) => {
+  if (dragPayload) {
+    lastDragClientY = e.clientY;
+    startDragAutoScroll();
+  }
+});
+window.addEventListener('dragend', () => { dragPayload = null; stopDragAutoScroll(); });
+window.addEventListener('drop', () => { stopDragAutoScroll(); });
 
 function openTab(id, btn) {
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -590,8 +669,71 @@ async function loadState() {
     if (s.config && !curCfg.theme) {
       applyConfigToLocal(s.config);
     }
+    if (s.update) renderUpdateState(s.update);
     document.getElementById('demoBtn').textContent = s.demo_mode ? '实况' : '演示';
   } catch (e) {}
+}
+
+function renderUpdateState(u) {
+  const cv = document.getElementById('curVerLbl');
+  if (cv && u.current_version) cv.textContent = 'v' + u.current_version;
+  const sm = document.getElementById('updSetMsg');
+  if (sm) sm.textContent = u.status_text || '已是最新版本';
+  const banner = document.getElementById('updateBanner');
+  if (!banner) return;
+  const activeOp = (u.status === 'downloading' || u.status === 'installing' || u.status === 'ready');
+  const showBanner = activeOp || (u.should_prompt && u.latest_version !== updateDismissedVer);
+  banner.className = 'upd-banner' + (showBanner ? ' show' : '');
+  if (!showBanner) return;
+
+  document.getElementById('updTitle').textContent = activeOp
+    ? (u.status_text || '正在更新…')
+    : `🚀 发现新版本 v${u.latest_version}（当前 v${u.current_version}）`;
+  document.getElementById('updDesc').textContent = activeOp
+    ? (u.asset_name || '')
+    : (u.release_name || '点击一键下载并自动安装重启');
+  const pw = document.getElementById('updProgWrap');
+  const pb = document.getElementById('updProgBar');
+  if (u.status === 'downloading' || u.status === 'installing') {
+    pw.style.display = 'block';
+    pb.style.width = (u.progress_pct || 0) + '%';
+    document.getElementById('updInstallBtn').disabled = true;
+    document.getElementById('updIgnoreBtn').style.display = 'none';
+  } else {
+    pw.style.display = 'none';
+    document.getElementById('updInstallBtn').disabled = false;
+    document.getElementById('updIgnoreBtn').style.display = 'inline-block';
+  }
+}
+async function checkForUpdates() {
+  const sm = document.getElementById('updSetMsg');
+  if (sm) sm.textContent = '正在检查 GitHub 最新版本…';
+  try {
+    const r = await fetch('/api/update/check', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const d = await r.json();
+    updateDismissedVer = '';
+    if (d.update) renderUpdateState(d.update);
+  } catch (e) { if (sm) sm.textContent = '检查更新失败'; }
+}
+async function ignoreUpdate() {
+  const r = await fetch('/api/update/ignore', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  const d = await r.json();
+  if (d.update) renderUpdateState(d.update);
+}
+async function installUpdate() {
+  const r = await fetch('/api/update/install', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+  const d = await r.json();
+  if (d.update) renderUpdateState(d.update);
+}
+function dismissUpdateBanner() {
+  const txt = document.getElementById('updTitle').textContent || '';
+  const m = txt.match(/v([\\d.]+)/);
+  if (m) updateDismissedVer = m[1];
+  document.getElementById('updateBanner').className = 'upd-banner';
+}
+async function toggleAutoUpdate() {
+  await patchConfig({auto_check_updates: !(curCfg.auto_check_updates !== false)});
+  syncFormFromCfg();
 }
 
 function applyConfigToLocal(cfg) {
@@ -624,6 +766,23 @@ function syncFormFromCfg() {
     const smOn = curCfg.smooth_interpolation !== false;
     smBtn.className = 'chip-toggle ' + (smOn ? 'on' : '');
     smBtn.textContent = smOn ? '✓ 原速 60 帧丝滑补帧' : '原生关键帧 (无补帧)';
+  }
+  const fsVal = Math.round((curCfg.font_scale ?? 1.0) * 100);
+  if (document.getElementById('font_scale')) {
+    document.getElementById('font_scale').value = fsVal;
+    document.getElementById('fontScaleLbl').textContent = fsVal + '%';
+  }
+  const fbBtn = document.getElementById('fontBoldBtn');
+  if (fbBtn) {
+    const fbOn = Boolean(curCfg.font_bold);
+    fbBtn.className = 'chip-toggle ' + (fbOn ? 'on' : '');
+    fbBtn.textContent = fbOn ? '✓ 全局字体加粗' : '全局字体加粗';
+  }
+  const auBtn = document.getElementById('autoUpdBtn');
+  if (auBtn) {
+    const auOn = curCfg.auto_check_updates !== false;
+    auBtn.className = 'chip-toggle ' + (auOn ? 'on' : '');
+    auBtn.textContent = auOn ? '✓ 自动推送更新' : '手动检查更新';
   }
   document.getElementById('rotation').value = curCfg.rotation || 'auto';
   document.getElementById('carousel_interval_s').value = curCfg.carousel_interval_s || 10;
@@ -692,8 +851,131 @@ function renderLayoutView() {
   document.getElementById('targetColWrap').style.display = isFf ? 'none' : 'flex';
   document.getElementById('colsBoard').style.display = isFf ? 'none' : 'flex';
   document.getElementById('freeformWrap').style.display = isFf ? 'block' : 'none';
+  const topBtn = document.getElementById('topFreeDragBtn');
+  if (topBtn) {
+    topBtn.className = 'chip-toggle ' + (isFf ? 'on' : '');
+    topBtn.textContent = isFf ? '✓ 全元素自由拖拽中 (按住Shift精调)' : '开启全元素鼠标拖拽';
+  }
+  renderTopPreviewOverlay();
   if (isFf) renderFreeformCanvas(); else renderColsBoard();
 }
+
+async function toggleTopFreeDrag() {
+  if (curCfg.layout_mode === 'freeform') {
+    await setLayoutMode('columns');
+  } else if (!curFreeform || !curFreeform.length) {
+    await convertToFreeform();
+  } else {
+    await setLayoutMode('freeform');
+  }
+}
+
+function renderLayerStage(dom, stageEl) {
+  if (!dom || !stageEl) return;
+  dom.innerHTML = '';
+  const sw = stageEl.clientWidth || 960;
+  const sh = stageEl.clientHeight || 231;
+  const sx = sw / 1920.0;
+  const sy = sh / 462.0;
+
+  curFreeform.forEach((ly, idx) => {
+    const meta = widgetCatalog.find(w => w.widget_type === ly.type);
+    const box = document.createElement('div');
+    box.className = 'ff-layer' + (idx === selLayerIdx ? ' selected' : '');
+    box.style.left = Math.round((ly.x || 0) * sx) + 'px';
+    box.style.top = Math.round((ly.y || 0) * sy) + 'px';
+    box.style.width = Math.round((ly.w || 320) * sx) + 'px';
+    box.style.height = Math.round((ly.h || 180) * sy) + 'px';
+    box.style.zIndex = String((ly.z || 1) + 2);
+    const lblSpan = document.createElement('span');
+    lblSpan.textContent = `${ly.label || (meta ? meta.name : ly.type)} · z${ly.z || 1}`;
+    const resHandle = document.createElement('div');
+    resHandle.className = 'ff-resize';
+    box.appendChild(lblSpan);
+    box.appendChild(resHandle);
+
+    box.onmousedown = (e) => {
+      e.stopPropagation();
+      selLayerIdx = idx;
+      const isRes = e.target.classList.contains('ff-resize');
+      const startX = e.clientX, startY = e.clientY;
+      const origX = ly.x || 0, origY = ly.y || 0, origW = ly.w || 320, origH = ly.h || 180;
+      const curSw = stageEl.clientWidth || 960, curSh = stageEl.clientHeight || 231;
+      const hint = document.getElementById('dragHintLbl');
+
+      function onMove(ev) {
+        const dx = (ev.clientX - startX) * (1920.0 / curSw);
+        const dy = (ev.clientY - startY) * (462.0 / curSh);
+        const snap = v => ev.shiftKey ? Math.round(v) : Math.round(v / 8) * 8;
+        if (isRes) {
+          ly.w = Math.max(60, Math.min(1920 - origX, snap(origW + dx)));
+          ly.h = Math.max(40, Math.min(462 - origY, snap(origH + dy)));
+        } else {
+          ly.x = Math.max(0, Math.min(1920 - origW, snap(origX + dx)));
+          ly.y = Math.max(0, Math.min(462 - origH, snap(origY + dy)));
+        }
+        box.style.left = Math.round(ly.x * curSw / 1920.0) + 'px';
+        box.style.top = Math.round(ly.y * curSh / 462.0) + 'px';
+        box.style.width = Math.round(ly.w * curSw / 1920.0) + 'px';
+        box.style.height = Math.round(ly.h * curSh / 462.0) + 'px';
+        if (hint) hint.textContent = `调整中：X=${ly.x} Y=${ly.y} · W=${ly.w} H=${ly.h}`;
+      }
+      function onUp() {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        if (hint) hint.textContent = '提示：开启自由画布后，可直接在上方屏幕预览中鼠标拖拽时钟、宠物和任意卡片的位置与大小';
+        renderTopPreviewOverlay();
+        renderFreeformCanvas();
+        renderInspector();
+        saveLayout();
+      }
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    };
+    dom.appendChild(box);
+  });
+}
+
+function renderTopPreviewOverlay() {
+  const ov = document.getElementById('topFfOverlay');
+  const wrap = document.getElementById('previewWrap');
+  if (!ov || !wrap) return;
+  const isFf = curCfg.layout_mode === 'freeform';
+  ov.className = 'preview-overlay' + (isFf ? ' active' : '');
+  if (!isFf) {
+    ov.innerHTML = '';
+    return;
+  }
+  renderLayerStage(ov, wrap);
+}
+
+(function initStageDrops() {
+  ['previewWrap', 'ffStage'].forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.ondragover = (e) => {
+      if (dragPayload && dragPayload.kind === 'new_widget') e.preventDefault();
+    };
+    el.ondrop = async (e) => {
+      if (!dragPayload || dragPayload.kind !== 'new_widget') return;
+      e.preventDefault();
+      const payload = dragPayload;
+      dragPayload = null;
+      stopDragAutoScroll();
+      const rect = el.getBoundingClientRect();
+      const rx = Math.max(0, Math.min(1920, Math.round((e.clientX - rect.left) * (1920.0 / Math.max(1, rect.width)))));
+      const ry = Math.max(0, Math.min(462, Math.round((e.clientY - rect.top) * (462.0 / Math.max(1, rect.height)))));
+      if (curCfg.layout_mode !== 'freeform') {
+        if (id === 'previewWrap') {
+          const ci = Math.min(curLayout.length - 1, Math.max(0, Math.floor((rx / 1920.0) * Math.max(1, curLayout.length))));
+          addWidgetToCol(ci, payload.type, payload.title);
+        }
+        return;
+      }
+      addFreeformLayer(payload.type, payload.title, rx, ry);
+    };
+  });
+})();
 
 async function setLayoutMode(mode) {
   if (mode === 'freeform' && (!curFreeform || !curFreeform.length)) {
@@ -777,62 +1059,7 @@ async function uploadBackdropAsset() {
 }
 
 function renderFreeformCanvas() {
-  const dom = document.getElementById('ffLayersDom');
-  const stage = document.getElementById('ffStage');
-  if (!dom || !stage) return;
-  dom.innerHTML = '';
-  const sw = stage.clientWidth || 960;
-  const sh = stage.clientHeight || 231;
-  const sx = sw / 1920.0;
-  const sy = sh / 462.0;
-
-  curFreeform.forEach((ly, idx) => {
-    const meta = widgetCatalog.find(w => w.widget_type === ly.type);
-    const box = document.createElement('div');
-    box.className = 'ff-layer' + (idx === selLayerIdx ? ' selected' : '');
-    box.style.left = Math.round((ly.x || 0) * sx) + 'px';
-    box.style.top = Math.round((ly.y || 0) * sy) + 'px';
-    box.style.width = Math.round((ly.w || 320) * sx) + 'px';
-    box.style.height = Math.round((ly.h || 180) * sy) + 'px';
-    box.style.zIndex = String((ly.z || 1) + 2);
-    box.innerHTML = `<span>${ly.label || (meta ? meta.name : ly.type)} · z${ly.z || 1}</span><div class="ff-resize"></div>`;
-
-    box.onmousedown = (e) => {
-      e.stopPropagation();
-      selLayerIdx = idx;
-      const isRes = e.target.classList.contains('ff-resize');
-      const startX = e.clientX, startY = e.clientY;
-      const origX = ly.x || 0, origY = ly.y || 0, origW = ly.w || 320, origH = ly.h || 180;
-      const curSw = stage.clientWidth || 960, curSh = stage.clientHeight || 231;
-
-      function onMove(ev) {
-        const dx = (ev.clientX - startX) * (1920.0 / curSw);
-        const dy = (ev.clientY - startY) * (462.0 / curSh);
-        const snap = v => Math.round(v / 8) * 8;
-        if (isRes) {
-          ly.w = Math.max(80, Math.min(1920 - origX, snap(origW + dx)));
-          ly.h = Math.max(48, Math.min(462 - origY, snap(origH + dy)));
-        } else {
-          ly.x = Math.max(0, Math.min(1920 - origW, snap(origX + dx)));
-          ly.y = Math.max(0, Math.min(462 - origH, snap(origY + dy)));
-        }
-        box.style.left = Math.round(ly.x * curSw / 1920.0) + 'px';
-        box.style.top = Math.round(ly.y * curSh / 462.0) + 'px';
-        box.style.width = Math.round(ly.w * curSw / 1920.0) + 'px';
-        box.style.height = Math.round(ly.h * curSh / 462.0) + 'px';
-      }
-      function onUp() {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
-        renderFreeformCanvas();
-        renderInspector();
-        saveLayout();
-      }
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
-    };
-    dom.appendChild(box);
-  });
+  renderLayerStage(document.getElementById('ffLayersDom'), document.getElementById('ffStage'));
 }
 
 async function loadWidgetsAndIcons() {
@@ -862,7 +1089,9 @@ function renderWidgetLib() {
       dragPayload = {kind: 'new_widget', type: w.widget_type, title: w.name};
       e.dataTransfer.effectAllowed = 'copy';
       e.dataTransfer.setData('text/plain', w.widget_type);
+      startDragAutoScroll();
     };
+    tile.ondragend = () => { dragPayload = null; stopDragAutoScroll(); };
     tile.onclick = () => {
       if (curCfg.layout_mode === 'freeform') {
         addFreeformLayer(w.widget_type, w.name);
@@ -875,21 +1104,25 @@ function renderWidgetLib() {
   });
 }
 
-function addFreeformLayer(wtype, title) {
+function addFreeformLayer(wtype, title, dropX, dropY) {
   const maxZ = curFreeform.reduce((m, l) => Math.max(m, l.z || 1), 1);
-  const w = (wtype === 'media_stage' || wtype === 'agent_stage') ? 760 : 380;
-  const h = (wtype === 'audio_spectrum' || wtype === 'lyrics_bar' || wtype === 'transit_line_bar') ? 140 : 220;
+  const isPet = (wtype === 'pet_companion');
+  const w = isPet ? 180 : ((wtype === 'media_stage' || wtype === 'agent_stage') ? 760 : 380);
+  const h = isPet ? 180 : ((wtype === 'audio_spectrum' || wtype === 'lyrics_bar' || wtype === 'transit_line_bar') ? 140 : 220);
+  const lx = (typeof dropX === 'number') ? Math.max(0, Math.min(1920 - w, Math.round(dropX - w / 2))) : (40 + (curFreeform.length * 24) % 600);
+  const ly = (typeof dropY === 'number') ? Math.max(0, Math.min(462 - h, Math.round(dropY - h / 2))) : (40 + (curFreeform.length * 20) % 160);
   curFreeform.push({
     id: 'ly_' + Date.now(),
     type: wtype,
-    x: 40 + (curFreeform.length * 24) % 600,
-    y: 40 + (curFreeform.length * 20) % 160,
-    w, h, z: maxZ + 1,
-    opacity: 1.0,
-    borderless: false,
-    opts: {},
+    x: lx,
+    y: ly,
+    w, h, z: isPet ? 99 : maxZ + 1,
+    opacity: isPet ? 0.0 : 1.0,
+    borderless: isPet,
+    opts: isPet ? {show_card: false, show_name: false} : {},
   });
   selLayerIdx = curFreeform.length - 1;
+  renderTopPreviewOverlay();
   renderFreeformCanvas();
   renderInspector();
   saveLayout();
@@ -1020,6 +1253,29 @@ function renderInspector() {
     </div>
   ` : '';
 
+  const opts = mod.opts || {};
+  const mScaleVal = (opts.font_scale !== undefined && opts.font_scale !== null && opts.font_scale !== '') ? String(opts.font_scale) : 'auto';
+  const mBoldVal = (opts.font_bold === true || opts.font_bold === 'true') ? 'true' : ((opts.font_bold === false || opts.font_bold === 'false') ? 'false' : 'auto');
+  const typoBar = `
+    <div class="row" style="gap:6px;margin-top:8px;padding-top:8px;border-top:1px solid var(--line);">
+      <span style="font-size:12px;color:var(--muted);">卡片字体</span>
+      <select onchange="updateModOpt('font_scale', this.value)" style="padding:3px 7px;width:auto;font-size:12px;">
+        <option value="auto" ${mScaleVal==='auto'?'selected':''}>跟随全局字号</option>
+        <option value="0.8" ${mScaleVal==='0.8'?'selected':''}>0.8x 紧凑</option>
+        <option value="0.9" ${mScaleVal==='0.9'?'selected':''}>0.9x 略小</option>
+        <option value="1.0" ${mScaleVal==='1.0'?'selected':''}>1.0x 标准</option>
+        <option value="1.15" ${mScaleVal==='1.15'?'selected':''}>1.15x 清晰</option>
+        <option value="1.3" ${mScaleVal==='1.3'?'selected':''}>1.3x 大字</option>
+        <option value="1.45" ${mScaleVal==='1.45'?'selected':''}>1.45x 超大</option>
+      </select>
+      <select onchange="updateModOpt('font_bold', this.value==='auto'?'auto':(this.value==='true'))" style="padding:3px 7px;width:auto;font-size:12px;">
+        <option value="auto" ${mBoldVal==='auto'?'selected':''}>跟随全局粗细</option>
+        <option value="true" ${mBoldVal==='true'?'selected':''}>卡片加粗</option>
+        <option value="false" ${mBoldVal==='false'?'selected':''}>常规细字</option>
+      </select>
+    </div>
+  `;
+
   if (mod.type === 'agent_stage') {
     const ad = curCfg.agent_display || {};
     const toggles = [
@@ -1044,7 +1300,7 @@ function renderInspector() {
         </div>
       </div>
       <div class="row">${toggles.map(([k, lbl]) => `<button class="chip-toggle ${ad[k]!==false?'on':''}" onclick="toggleAgentKey('${k}')">${lbl}</button>`).join('')}</div>
-    `;
+    ` + typoBar;
     return;
   }
 
@@ -1057,13 +1313,12 @@ function renderInspector() {
     ins.innerHTML = ffBar + `
       <div style="margin-bottom:8px;"><b>Board 显示控制</b></div>
       <div class="row">${toggles.map(([k, lbl]) => `<button class="chip-toggle ${bd[k]!==false?'on':''}" onclick="toggleBoardKey('${k}')">${lbl}</button>`).join('')}</div>
-    `;
+    ` + typoBar;
     return;
   }
 
   const meta = widgetCatalog.find(w => w.widget_type === mod.type) || {};
   const schema = meta.schema || {supports_icon: true, styles: [], toggles: [], fields: []};
-  const opts = mod.opts || {};
   const curStyle = mod.style || ((schema.styles && schema.styles[0]) ? schema.styles[0][0] : 'standard');
   const curIcon = mod.icon || meta.default_icon || 'sparkle';
 
@@ -1130,6 +1385,7 @@ function renderInspector() {
       <div class="row">${petBarHtml}${fieldsHtml}${titleInputHtml}</div>
     </div>
     ${togglesHtml}
+    ${typoBar}
     ${webHtmlBox}
     ${stickerUploadBox}
     ${iconPickerHtml}
@@ -1507,6 +1763,10 @@ async function toggleSmoothInterp() {
   await patchConfig({smooth_interpolation: !(curCfg.smooth_interpolation !== false)});
   syncFormFromCfg();
 }
+async function toggleGlobalBold() {
+  await patchConfig({font_bold: !Boolean(curCfg.font_bold)});
+  syncFormFromCfg();
+}
 async function saveHwCfg() {
   const mode = document.getElementById('fps_mode').value;
   document.getElementById('fps').disabled = (mode === 'max');
@@ -1516,6 +1776,7 @@ async function saveHwCfg() {
     frost_opacity: Number(document.getElementById('frost_opacity').value) / 100.0,
     fps_mode: mode,
     fps: Number(document.getElementById('fps').value || 60),
+    font_scale: Number(document.getElementById('font_scale') ? document.getElementById('font_scale').value : 100) / 100.0,
     rotation: document.getElementById('rotation').value,
     carousel_interval_s: Number(document.getElementById('carousel_interval_s').value),
     weather_city: document.getElementById('weather_city').value.trim(),
@@ -1687,6 +1948,7 @@ def start_web_server(
     media_audio: Optional[Any] = None,
     context_watcher: Optional[Any] = None,
     web_widget_engine: Optional[Any] = None,
+    update_service: Optional[Any] = None,
 ) -> ThreadingHTTPServer:
     """Create and start the background ThreadingHTTPServer."""
     pe = pet_engine or PetEngine()
@@ -1901,6 +2163,9 @@ def start_web_server(
                 self._send_json(HTTPStatus.OK, {"pets": pets})
             elif path == "/api/autostart":
                 self._send_json(HTTPStatus.OK, {"enabled": get_autostart_enabled()})
+            elif path == "/api/update/status":
+                st = update_service.get_status() if update_service else {"has_update": False, "status": "idle"}
+                self._send_json(HTTPStatus.OK, {"ok": True, "update": st})
             elif path == "/api/supported-agents":
                 snap = frame_buffer.get_snapshot_dict()
                 active_provs = {str(a.get("provider", "")).lower() for a in (snap.get("agents") or [])}
@@ -1964,7 +2229,13 @@ def start_web_server(
                     self._send_json(HTTPStatus.OK, {"ok": True, "config": config_mgr.to_dict()})
                 elif path == "/api/scenes/convert-freeform":
                     cur_c = config_mgr.get()
-                    layers = convert_columns_to_freeform(cur_c.layout)
+                    layers = convert_columns_to_freeform(
+                        cur_c.layout,
+                        pet_enabled=cur_c.pet_enabled,
+                        pet_position=cur_c.pet_position,
+                        pet_anchor=cur_c.pet_anchor,
+                        pet_scale=cur_c.pet_scale,
+                    )
                     config_mgr.update({"layout_mode": "freeform", "freeform_layers": layers})
                     if on_config_updated:
                         on_config_updated()
@@ -2038,6 +2309,16 @@ def start_web_server(
                         self._send_json(HTTPStatus.OK, {"ok": False, "error": "当前模式不支持硬件帧率探测"})
                     else:
                         self._send_json(HTTPStatus.OK, on_probe_fps())
+                elif path == "/api/update/check":
+                    st = update_service.check_now(manual=True) if update_service else {"has_update": False}
+                    self._send_json(HTTPStatus.OK, {"ok": True, "update": st})
+                elif path == "/api/update/ignore":
+                    body = self._read_json()
+                    st = update_service.ignore_version(body.get("version")) if update_service else {}
+                    self._send_json(HTTPStatus.OK, {"ok": True, "update": st})
+                elif path == "/api/update/install":
+                    st = update_service.start_install() if update_service else {"status": "error", "error": "Updater unavailable"}
+                    self._send_json(HTTPStatus.OK, {"ok": True, "update": st})
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             except Exception as exc:

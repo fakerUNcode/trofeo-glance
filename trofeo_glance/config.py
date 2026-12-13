@@ -213,8 +213,15 @@ def _compute_col_mod_rects(x: int, y: int, cw: int, avail_h: int, n_m: int) -> l
     ]
 
 
-def convert_columns_to_freeform(layout: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Convert column-based layout into pixel-accurate freeform layers (1920x462)."""
+def convert_columns_to_freeform(
+    layout: list[dict[str, Any]],
+    *,
+    pet_enabled: bool = True,
+    pet_position: str = "agent_br",
+    pet_anchor: str = "br",
+    pet_scale: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Convert column-based layout into pixel-accurate freeform layers (1920x462) including draggable pet."""
     cols = layout if (isinstance(layout, list) and len(layout) >= 1) else default_layout()
     total_w = sum(max(0.08, float(c.get("weight") or 0.25)) for c in cols)
     pad_x, pad_y, gutter = 18, 16, 16
@@ -223,12 +230,15 @@ def convert_columns_to_freeform(layout: list[dict[str, Any]]) -> list[dict[str, 
     cur_x = pad_x
     layers: list[dict[str, Any]] = []
     z_idx = 1
+    has_pet_layer = False
     for idx_c, col in enumerate(cols):
         w_ratio = max(0.08, float(col.get("weight") or 0.25)) / total_w
         cw = (1920 - pad_x - cur_x) if idx_c == len(cols) - 1 else int(round(avail_w * w_ratio))
         mods = (col.get("modules") or [{"type": "custom_text"}])[:4]
         rects = _compute_col_mod_rects(cur_x, pad_y, cw, avail_h, len(mods))
         for mod, (mx, my, mw, mh) in zip(mods, rects):
+            if mod.get("type") == "pet_companion":
+                has_pet_layer = True
             layer = deepcopy(mod)
             layer.setdefault("id", f"layer_{z_idx}_{mod.get('type', 'mod')}")
             layer["x"] = int(mx)
@@ -241,6 +251,43 @@ def convert_columns_to_freeform(layout: list[dict[str, Any]]) -> list[dict[str, 
             layers.append(layer)
             z_idx += 1
         cur_x += cw + gutter
+
+    if pet_enabled and pet_position != "hidden" and not has_pet_layer:
+        pw = int(round(170 * max(0.6, min(1.5, float(pet_scale or 1.0)))))
+        ph = int(round(170 * max(0.6, min(1.5, float(pet_scale or 1.0)))))
+        px = 1920 - pad_x - pw - 16
+        py = 462 - pad_y - ph - 8
+        for ly in layers:
+            if ly.get("type") == "agent_stage" and pet_position in ("agent_br", "col:1"):
+                px = int(ly["x"] + ly["w"] - pw - 12)
+                py = int(ly["y"] + ly["h"] - ph - 8)
+                break
+            if ly.get("type") == "agent_board" and pet_position == "board_br":
+                px = int(ly["x"] + ly["w"] - pw - 12)
+                py = int(ly["y"] + ly["h"] - ph - 8)
+                break
+            if ly.get("type") == "clock_date" and pet_position in ("clock_br", "col:0"):
+                px = int(ly["x"] + ly["w"] - pw - 12)
+                py = int(ly["y"] + ly["h"] - ph - 8)
+                break
+        if pet_anchor in ("bl", "tl"):
+            px = max(pad_x, px - 180)
+        if pet_anchor in ("tr", "tl"):
+            py = max(pad_y, py - 180)
+        layers.append(
+            {
+                "id": "layer_pet_free",
+                "type": "pet_companion",
+                "x": max(0, min(1920 - pw, px)),
+                "y": max(0, min(462 - ph, py)),
+                "w": pw,
+                "h": ph,
+                "z": 99,
+                "opacity": 0.0,
+                "borderless": True,
+                "opts": {"show_card": False, "show_name": False},
+            }
+        )
     return layers
 
 
@@ -375,11 +422,11 @@ def default_scene_rules() -> list[dict[str, Any]]:
         {
             "rule_id": "rule_music",
             "name": "播放音乐切黑胶频谱",
-            "enabled": False,
+            "enabled": True,
             "match_type": "media_playing",
             "value": "",
             "target_scene_id": "music_atmosphere",
-            "debounce_s": 2.0,
+            "debounce_s": 1.5,
         },
         {
             "rule_id": "rule_fullscreen",
@@ -423,6 +470,10 @@ class AppConfig:
     fps_mode: str = "max"  # max | custom
     fps: int = MAX_DISPLAY_FPS
     smooth_interpolation: bool = True
+    font_scale: float = 1.0
+    font_bold: bool = False
+    auto_check_updates: bool = True
+    ignored_update_version: str = ""
     weather_city: str = ""
     weather_lat: float | None = None
     weather_lon: float | None = None
@@ -511,6 +562,10 @@ class AppConfig:
             fps_mode=fmode,
             fps=max(1, min(MAX_DISPLAY_FPS, int(self.fps))),
             smooth_interpolation=bool(getattr(self, "smooth_interpolation", True)),
+            font_scale=max(0.75, min(1.50, round(float(getattr(self, "font_scale", 1.0) or 1.0), 2))),
+            font_bold=bool(getattr(self, "font_bold", False)),
+            auto_check_updates=bool(getattr(self, "auto_check_updates", True)),
+            ignored_update_version=str(getattr(self, "ignored_update_version", "") or "").strip(),
             weather_city=str(self.weather_city or "").strip(),
             weather_lat=self.weather_lat,
             weather_lon=self.weather_lon,

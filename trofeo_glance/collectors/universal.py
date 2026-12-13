@@ -125,33 +125,37 @@ class UniversalAgentCollector:
                         proc_hit = True
                         break
 
-            newest_log = _find_newest_log(spec, recent_window_s, now)
-            if not proc_hit and newest_log is None:
+            newest_log = _find_newest_log(spec, min(recent_window_s, 120), now)
+            if newest_log is None:
                 continue
 
-            status = AgentStatus.WORKING if proc_hit else AgentStatus.DONE
-            title = f"{spec.display_name} 任务"
-            prompt = "正在本地运行中…" if proc_hit else "最近完成的本地任务"
-            elapsed = 0.0
-            log_quota: Optional[AgentQuota] = None
+            try:
+                mt = newest_log.stat().st_mtime
+                age = max(0.0, now - mt)
+            except OSError:
+                continue
+            if age > 120.0:
+                continue
 
-            if newest_log is not None:
-                try:
-                    mt = newest_log.stat().st_mtime
-                    age = max(0.0, now - mt)
-                except OSError:
-                    age = 0.0
-                st_log, t_log, p_log, q_log = _extract_snippet_and_quota(newest_log, spec)
-                if proc_hit:
-                    status = st_log if st_log.is_urgent else AgentStatus.WORKING
-                    elapsed = age if age < 3600 else 60.0
-                else:
-                    status = st_log if st_log == AgentStatus.ERROR else AgentStatus.DONE
-                if t_log:
-                    title = t_log
-                if p_log:
-                    prompt = p_log
-                log_quota = q_log
+            st_log, t_log, p_log, q_log = _extract_snippet_and_quota(newest_log, spec)
+            # Do not fabricate a running task from idle processes or finished historical logs
+            if st_log not in (
+                AgentStatus.WORKING,
+                AgentStatus.NEEDS_APPROVAL,
+                AgentStatus.NEEDS_INPUT,
+                AgentStatus.ERROR,
+            ):
+                continue
+            if not proc_hit and age > 45.0:
+                continue
+            if not p_log and t_log == f"{spec.display_name} 会话":
+                continue
+
+            status = st_log if (st_log.is_urgent or st_log == AgentStatus.WORKING) else AgentStatus.WORKING
+            title = t_log or f"{spec.display_name} 会话"
+            prompt = p_log or ""
+            elapsed = age if age < 3600 else 60.0
+            log_quota: Optional[AgentQuota] = q_log
 
             quota = resolve_agent_quota(
                 spec.provider,
@@ -172,7 +176,7 @@ class UniversalAgentCollector:
                     model_name=spec.display_name,
                     workspace="",
                     quota=quota,
-                    updated_at=now if proc_hit else (newest_log.stat().st_mtime if newest_log else now),
+                    updated_at=mt,
                     is_active=True,
                 )
             )

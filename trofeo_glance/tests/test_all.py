@@ -707,6 +707,112 @@ class TestGlanceV2(unittest.TestCase):
         self.assertNotEqual(fr0.tobytes(), fr1.tobytes())
         be.close()
 
+    def test_no_fake_tasks_when_idle(self) -> None:
+        from unittest.mock import patch
+        from trofeo_glance.collectors.universal import UniversalAgentCollector
+
+        # Running idle IDE process without fresh active log must not fabricate a task
+        uc = UniversalAgentCollector()
+        with patch("trofeo_glance.collectors.universal.running_process_names", return_value={"code.exe", "cursor.exe"}), \
+             patch("trofeo_glance.collectors.universal.running_process_cmdlines", return_value=[]), \
+             patch("trofeo_glance.collectors.universal._find_newest_log", return_value=None):
+            self.assertEqual(uc.collect(CustomStore(), recent_window_s=1800), [])
+
+        snap = DisplaySnapshot(now_ts=time.time(), weather=WeatherInfo(), agents=[])
+        img = render_frame(snap, theme_name="cement_frost")
+        self.assertEqual(img.size, (WIDTH, HEIGHT))
+
+    def test_typography_scale_and_bold_adaptive_layout(self) -> None:
+        now = time.time()
+        demo = build_demo_agents(now=now)[:2]
+        wx = WeatherInfo(city="杭州市", temp_c=14.0, temp_min_c=9.0, temp_max_c=17.0, condition_zh="晴", icon_key="sun", location_source="gps", updated_at=now)
+        snap = DisplaySnapshot(now_ts=now, weather=wx, agents=demo, active_index=0)
+        img_sm = render_frame(snap, theme_name="cement_frost", font_scale=0.8, font_bold=False)
+        img_lg = render_frame(snap, theme_name="cement_frost", font_scale=1.35, font_bold=True)
+        self.assertEqual(img_sm.size, (WIDTH, HEIGHT))
+        self.assertEqual(img_lg.size, (WIDTH, HEIGHT))
+        self.assertNotEqual(img_sm.tobytes(), img_lg.tobytes())
+
+        # Per-module override works without errors
+        lay = [{"weight": 0.5, "modules": [{"type": "clock_date", "opts": {"font_scale": 1.3, "font_bold": True}}]}, {"weight": 0.5, "modules": [{"type": "weather_gps", "opts": {"font_scale": 0.85}}]}]
+        img_mod = render_frame(snap, theme_name="linear", layout=lay)
+        self.assertEqual(img_mod.size, (WIDTH, HEIGHT))
+
+    def test_freeform_conversion_includes_draggable_pet_and_clock(self) -> None:
+        from trofeo_glance.config import convert_columns_to_freeform, default_layout
+
+        layers = convert_columns_to_freeform(default_layout(), pet_enabled=True, pet_position="agent_br", pet_scale=1.0)
+        types = [ly.get("type") for ly in layers]
+        self.assertIn("clock_date", types)
+        self.assertIn("pet_companion", types)
+        pet_ly = next(ly for ly in layers if ly.get("type") == "pet_companion")
+        self.assertTrue(pet_ly.get("borderless"))
+        self.assertEqual(pet_ly.get("opacity"), 0.0)
+
+        snap = DisplaySnapshot(now_ts=time.time(), weather=WeatherInfo(), agents=[])
+        img = render_frame(snap, theme_name="cement_frost", layout_mode="freeform", freeform_layers=layers, pet_engine=PetEngine(), pet_enabled=True)
+        self.assertEqual(img.size, (WIDTH, HEIGHT))
+
+    def test_music_auto_switch_rule_and_fallback(self) -> None:
+        from trofeo_glance.config import default_scene_rules, default_scenes
+        from trofeo_glance.scene_engine import SceneEngine
+
+        rules = default_scene_rules()
+        music_rule = next(r for r in rules if r["rule_id"] == "rule_music")
+        self.assertTrue(music_rule["enabled"])
+
+        eng = SceneEngine()
+        scenes = default_scenes()
+        t0 = 2000.0
+        # 1. SMTC is_playing triggers music_atmosphere after debounce
+        eng.evaluate(scenes, rules, "default_work", True, False, {}, {"is_playing": True, "app_name": "cloudmusic"}, None, now_ts=t0)
+        sc, rid, _ = eng.evaluate(scenes, rules, "default_work", True, False, {}, {"is_playing": True, "app_name": "cloudmusic"}, None, now_ts=t0 + 2.0)
+        self.assertEqual(sc["scene_id"], "music_atmosphere")
+        self.assertEqual(rid, "rule_music")
+
+        # 2. Fallback: music app running + audio RMS signal also triggers music_atmosphere
+        eng2 = SceneEngine()
+        eng2.evaluate(scenes, rules, "default_work", True, False, {}, {"is_playing": False, "music_app_active": True, "rms": 0.05}, None, now_ts=t0)
+        sc2, rid2, _ = eng2.evaluate(scenes, rules, "default_work", True, False, {}, {"is_playing": False, "music_app_active": True, "rms": 0.05}, None, now_ts=t0 + 2.0)
+        self.assertEqual(sc2["scene_id"], "music_atmosphere")
+
+    def test_updater_semver_and_ignore_logic(self) -> None:
+        from trofeo_glance.updater import UpdateService, is_newer_version, select_platform_asset
+
+        self.assertTrue(is_newer_version("3.1.0", "3.0.0"))
+        self.assertFalse(is_newer_version("3.0.0", "3.0.0"))
+        self.assertFalse(is_newer_version("2.4.0", "3.0.0"))
+
+        assets = [
+            {"name": "TrofeoGlance-v3.1.0-macos-arm64.zip", "browser_download_url": "https://example.com/mac.zip"},
+            {"name": "TrofeoGlance-v3.1.0-win64.zip", "browser_download_url": "https://example.com/win.zip"},
+        ]
+        picked = select_platform_asset(assets)
+        self.assertIsNotNone(picked)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = ConfigManager(Path(td) / "cfg.json")
+            upd = UpdateService(cfg)
+            upd._state["has_update"] = True
+            upd._state["latest_version"] = "3.9.0"
+            upd._state["status"] = "available"
+            self.assertTrue(upd.get_status()["should_prompt"])
+            upd.ignore_version("3.9.0")
+            self.assertFalse(upd.get_status()["should_prompt"])
+
+    def test_weather_macos_ip_fallback_and_cache_path(self) -> None:
+        from unittest.mock import patch
+        from trofeo_glance.weather import _cache_path
+
+        self.assertEqual(_cache_path().name, "weather_cache.json")
+        ws = WeatherService()
+        with patch("trofeo_glance.weather._http_json", return_value={"success": True, "latitude": 31.23, "longitude": 121.47, "city": "Shanghai"}):
+            res = ws._geolocate_ip()
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res[0], "上海")
+            self.assertAlmostEqual(res[1], 31.23, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

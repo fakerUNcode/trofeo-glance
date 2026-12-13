@@ -23,6 +23,7 @@ from .quota_engine import configure_budgets
 from .renderer import render_frame
 from .scene_engine import ContextWatcher, SceneEngine, UrgentBannerTracker
 from .studio_app import _acquire_named_mutex, _release_named_mutex, focus_existing_studio_window
+from .updater import UpdateService
 from .usb_ly_driver import PANEL_REFRESH_HZ, WinUsbLyDisplay, encode_jpeg_for_ly
 from .weather import WeatherService
 from .web_server import FrameBuffer, start_web_server
@@ -246,6 +247,8 @@ def run_daemon(
     stop_event = threading.Event()
     usb_pusher = _AsyncUsbPusher(usb, stop_event)
     usb_pusher.start()
+    updater = UpdateService(cfg_mgr, on_request_shutdown=stop_event.set)
+    updater.start()
 
     def on_cfg_change() -> None:
         c = cfg_mgr.get()
@@ -275,10 +278,12 @@ def run_daemon(
             media_audio=media_audio,
             context_watcher=context_watcher,
             web_widget_engine=web_widget_engine,
+            update_service=updater,
         )
     except OSError as exc:
         log.info("Port %d already bound (%s) — existing daemon is active.", cfg.http_port, exc)
         stop_event.set()
+        updater.stop()
         usb_pusher.stop()
         _release_named_mutex(daemon_lock)
         return 0
@@ -469,6 +474,8 @@ def run_daemon(
                 agent_display=c.agent_display,
                 board_display=c.board_display,
                 smooth_interpolation=c.smooth_interpolation,
+                font_scale=c.font_scale,
+                font_bold=c.font_bold,
             )
             cur_render_ms = (time.perf_counter() - t_render_start) * 1000.0
             render_ms_ema = cur_render_ms if render_ms_ema <= 0.0 else (render_ms_ema * 0.8 + cur_render_ms * 0.2)
@@ -500,6 +507,7 @@ def run_daemon(
                         "jpeg_kb": round(usb.last_jpeg_kb, 1) if (c.usb_enabled and usb.connected) else 0.0,
                         "smooth_interpolation": c.smooth_interpolation,
                     },
+                    "update": updater.get_status(),
                 },
             )
 
@@ -517,6 +525,7 @@ def run_daemon(
                 stop_event.wait(frame_period - elapsed)
     finally:
         stop_event.set()
+        updater.stop()
         usb_pusher.stop()
         usb.close()
         web_widget_engine.stop()

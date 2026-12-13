@@ -32,7 +32,7 @@ class ClaudeCodeCollector:
         age = max(0.0, now - mtime)
         procs = running_process_names()
         proc_running = any("claude" in p for p in procs)
-        if not proc_running and age > recent_window_s:
+        if not proc_running or age > 90:
             return []
 
         lines = tail_lines(newest, count=20)
@@ -78,7 +78,7 @@ class ClaudeCodeCollector:
                 display_name="Claude Code",
                 status=status,
                 task_title=title,
-                important_prompt=prompt or "正在分析代码库…",
+                important_prompt=prompt or "",
                 elapsed_s=age if proc_running else 0.0,
                 model_name=model,
                 workspace=newest.parent.name,
@@ -107,7 +107,7 @@ class GeminiCliCollector:
         age = max(0.0, now - mtime)
         procs = running_process_names()
         proc_running = any(p.startswith("gemini") for p in procs)
-        if not proc_running and age > recent_window_s:
+        if not proc_running or age > 90:
             return []
 
         title = "Gemini CLI 会话"
@@ -135,7 +135,7 @@ class GeminiCliCollector:
                 display_name="Gemini CLI",
                 status=status,
                 task_title=title,
-                important_prompt=prompt or "正在执行终端代理任务…",
+                important_prompt=prompt or "",
                 elapsed_s=age if proc_running else 0.0,
                 model_name="Gemini CLI",
                 workspace="",

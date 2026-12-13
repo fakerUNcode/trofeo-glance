@@ -1,4 +1,4 @@
-# Trofeo Glance v3.0.0 — 利民 TROFEO VISION 9.16 LCD 跨平台智控与设计工坊
+# Trofeo Glance v3.1.0 — 利民 TROFEO VISION 9.16 LCD 跨平台智控与设计工坊
 
 支持 **Windows（原生 WinUSB 免驱）** 与 **macOS（libusb / PyUSB）** 驱动 **利民（Thermalright）TROFEO VISION 9.16 LCD WHITE（1920×462，`0416:5408`）**。
 
@@ -9,6 +9,8 @@
 - **多场景自动化引擎 + AI 紧急事件横幅**：支持按前台进程、窗口标题、全屏游戏、音乐播放、键鼠闲置、天气与时段自动防抖切换场景，并在非 AI 场景自动弹出 5 秒顶部紧急审批/报错提示横幅。
 - **黑胶歌词频谱 & 离屏 Web 插件**：原生对接 Windows SMTC 媒体信息、WASAPI Loopback 48 频段实时频谱、本地/在线 LRC 同步歌词，以及 Edge/Chrome 离屏 WebView 3D 星海/HTML 插件。
 - **公司级独特设计语言主题 + 多项目 1:1 分屏**：内置水泥白磨砂、Google Gemini、Apple Liquid Glass、Claude Paper、Figma Canvas、Vercel Geist、Stripe Mesh、Linear Dark、机场翻牌、山手线电车等 24+ 主题，官方矢量品牌图标，2 个项目自动 **1:1 左右分屏**，实时展示模型、工作 Step 与 5h/周额度。
+- **全元素鼠标自由拖拽 + 小屏字体自适应排版**：支持在顶部屏幕预览上直接用鼠标拖拽调整时钟、宠物、天气与所有卡片的位置和大小；支持全局与单卡片字号缩放（75%–150%）及加粗开关，自动适配紧凑小屏；支持底部拖卡片边缘自动上滚。
+- **跨平台天气 & 音乐自动切场景 & 一键自动更新**：修复 macOS SSL/IP 天气定位与缓存路径；无运行智能体时看板显示「当前无任务」；修复 SMTC 多会话优先与国产播放器兜底切黑胶场景；内置 GitHub Releases 自动推送、忽略版本记忆与一键下载安装重启。
 - **静默后台守护 + 开机自启**：关闭 Studio 窗口依然维持硬件帧流与 HTTP 预览/MJPEG 推流（`/frame.jpg`、`/stream.mjpg`）。
 
 ## 快速开始

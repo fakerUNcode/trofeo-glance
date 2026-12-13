@@ -25,6 +25,8 @@ python3 -m PyInstaller --noconfirm --clean --onefile --windowed \
   --hidden-import usb.backend.libusb1 \
   --hidden-import numpy \
   --hidden-import zstandard \
+  --hidden-import certifi \
+  --collect-data certifi \
   run_daemon.py
 
 python3 -m PyInstaller --noconfirm --clean --windowed \

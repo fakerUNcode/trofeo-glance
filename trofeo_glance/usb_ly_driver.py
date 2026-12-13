@@ -497,6 +497,10 @@ if os.name == "nt":
         ctypes.c_void_p,
     ]
     _winusb.WinUsb_ReadPipe.restype = wintypes.BOOL
+    _winusb.WinUsb_ResetPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+    _winusb.WinUsb_ResetPipe.restype = wintypes.BOOL
+    _winusb.WinUsb_FlushPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+    _winusb.WinUsb_FlushPipe.restype = wintypes.BOOL
 
 
 def _parse_guid(guid_str: str) -> "_GUID":
@@ -807,12 +811,19 @@ class WinUsbLyDisplay(_UsbTelemetryMixin):
             self.status_text = "未找到可用的 USB Bulk 端点"
             return False
 
-        self._set_pipe_timeout(self._ep_out, 5000)
+        self._reset_pipes()
+        self._set_pipe_timeout(self._ep_out, 1500)
         self._set_pipe_timeout(self._ep_in, 1000)
 
         try:
-            self._write_raw(self._ep_out, build_handshake_packet())
-            reply = self._read_raw(self._ep_in, _HANDSHAKE_READ_SIZE)
+            try:
+                self._write_raw(self._ep_out, build_handshake_packet())
+                reply = self._read_raw(self._ep_in, _HANDSHAKE_READ_SIZE)
+            except OSError:
+                self._reset_pipes()
+                time.sleep(0.08)
+                self._write_raw(self._ep_out, build_handshake_packet())
+                reply = self._read_raw(self._ep_in, _HANDSHAKE_READ_SIZE)
             info = parse_handshake_reply(reply, pid=self.pid)
         except Exception as exc:
             self.close()
@@ -825,6 +836,7 @@ class WinUsbLyDisplay(_UsbTelemetryMixin):
                 self.status_text = f"LY 握手失败: {exc}"
             return False
 
+        self._set_pipe_timeout(self._ep_out, 3000)
         self.handshake_info = info
         self.connected = True
         self.status_text = (
@@ -856,6 +868,17 @@ class WinUsbLyDisplay(_UsbTelemetryMixin):
         self._ep_out = ep_out
         self._ep_in = ep_in
         return True
+
+    def _reset_pipes(self) -> None:
+        if os.name != "nt" or not self._winusb_handle:
+            return
+        wh = ctypes.c_void_p(self._winusb_handle)
+        try:
+            _winusb.WinUsb_ResetPipe(wh, ctypes.c_ubyte(self._ep_out))
+            _winusb.WinUsb_ResetPipe(wh, ctypes.c_ubyte(self._ep_in))
+            _winusb.WinUsb_FlushPipe(wh, ctypes.c_ubyte(self._ep_in))
+        except Exception:
+            pass
 
     def _set_pipe_timeout(self, pipe_id: int, timeout_ms: int) -> None:
         val = wintypes.ULONG(timeout_ms)
